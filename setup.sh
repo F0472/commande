@@ -1,43 +1,33 @@
-#!/bin/bash
-set -u
+$ErrorActionPreference = "Continue"
+$LogFile = "C:\ProgramData\wazuh-remediation-windows.log"
+"[$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')] === Debut remediation Windows ===" | Tee-Object -FilePath $LogFile -Append
 
-LOG_FILE="/var/log/wazuh-remediation-linux.log"
-echo "[$(date '+%F %T')] === Debut remediation Linux ===" | tee -a "$LOG_FILE"
+try {
+    Set-NetFirewallProfile -Profile Domain,Public,Private -Enabled True
+    "[$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')] Pare-feu active sur Domain, Public, Private" | Tee-Object -FilePath $LogFile -Append
+} catch {
+    "[$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')] Erreur pare-feu : $_" | Tee-Object -FilePath $LogFile -Append
+}
 
-# 1. Mise a jour des paquets de securite (Debian/Ubuntu)
-if command -v apt-get >/dev/null 2>&1; then
-  DEBIAN_FRONTEND=noninteractive apt-get update -qq >> "$LOG_FILE" 2>&1 || true
-  DEBIAN_FRONTEND=noninteractive apt-get upgrade -y -qq >> "$LOG_FILE" 2>&1 || true
-fi
+try {
+    Disable-WindowsOptionalFeature -Online -FeatureName SMB1Protocol -NoRestart -ErrorAction SilentlyContinue | Out-Null
+    "[$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')] Verification SMBv1 effectuee" | Tee-Object -FilePath $LogFile -Append
+} catch {
+    "[$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')] Erreur SMBv1 : $_" | Tee-Object -FilePath $LogFile -Append
+}
 
-# 2. Durcissement parametres noyau / reseau
-sysctl -w net.ipv4.conf.all.accept_redirects=0 >> "$LOG_FILE" 2>&1 || true
-sysctl -w net.ipv4.conf.all.send_redirects=0 >> "$LOG_FILE" 2>&1 || true
-sysctl -w net.ipv4.tcp_syncookies=1 >> "$LOG_FILE" 2>&1 || true
+try {
+    Update-MpSignature -ErrorAction SilentlyContinue
+    Start-MpScan -ScanType QuickScan -ErrorAction SilentlyContinue
+    "[$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')] Signatures Defender mises a jour et scan rapide lance" | Tee-Object -FilePath $LogFile -Append
+} catch {
+    "[$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')] Erreur Defender : $_" | Tee-Object -FilePath $LogFile -Append
+}
 
-cat << 'EOF' > /etc/sysctl.d/99-wazuh-hardening.conf
-net.ipv4.conf.all.accept_redirects = 0
-net.ipv4.conf.all.send_redirects = 0
-net.ipv4.tcp_syncookies = 1
-EOF
-sysctl --system >> "$LOG_FILE" 2>&1 || true
+$ArDir = "C:\Program Files (x86)\ossec-agent\active-response\bin"
+if (Test-Path $ArDir) {
+    Copy-Item -Path $PSCommandPath -Destination "$ArDir\remediate-windows.ps1" -Force
+    "[$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')] Copie vers $ArDir\remediate-windows.ps1 effectuee" | Tee-Object -FilePath $LogFile -Append
+}
 
-# 3. Desactivation de root en SSH si sshd est installe
-if [ -f /etc/ssh/sshd_config ]; then
-  cp -n /etc/ssh/sshd_config /etc/ssh/sshd_config.bak 2>/dev/null || true
-  if grep -qE "^#?PermitRootLogin" /etc/ssh/sshd_config; then
-    sed -i 's/^#\?PermitRootLogin.*/PermitRootLogin no/' /etc/ssh/sshd_config
-  else
-    echo "PermitRootLogin no" >> /etc/ssh/sshd_config
-  fi
-  systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null || true
-fi
-
-# 4. Installation dans le dossier active-response de l'agent Wazuh si present
-if [ -d /var/ossec/active-response/bin ]; then
-  cp "$0" /var/ossec/active-response/bin/remediate-linux.sh
-  chmod 750 /var/ossec/active-response/bin/remediate-linux.sh
-  chown root:wazuh /var/ossec/active-response/bin/remediate-linux.sh 2>/dev/null || true
-fi
-
-echo "[$(date '+%F %T')] === Fin remediation Linux ===" | tee -a "$LOG_FILE"
+"[$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')] === Fin remediation Windows ===" | Tee-Object -FilePath $LogFile -Append
