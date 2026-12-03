@@ -13,7 +13,6 @@ log_line() {
   echo "[$(date '+%F %T')] $1" | sudo tee -a "$LOG_FILE" >/dev/null
 }
 
-# 1. Recuperer OPENROUTER_API_KEY depuis l'environnement ou le conteneur Wazuh
 if [ -z "${OPENROUTER_API_KEY:-}" ]; then
   for p in /var/ossec/integrations/custom-openrouter.py /var/ossec/integartions/custom-openrouter.py; do
     if sudo docker exec "$MANAGER_CONTAINER" test -f "$p" 2>/dev/null; then
@@ -33,10 +32,8 @@ fi
 
 log_line "=== Debut analyse CVE Wazuh Indexer (9200) via OpenRouter ==="
 
-# 2. Lister les agents Wazuh
 AGENTS_LIST=$(sudo docker exec "$MANAGER_CONTAINER" /var/ossec/bin/agent_control -l 2>/dev/null || true)
 
-# 3. Interroger l'Indexer Wazuh sur wazuh-states-vulnerabilities-*
 QUERY_JSON=$(cat <<EOF
 {
   "size": 200,
@@ -59,16 +56,14 @@ if [ -z "$VULN_RAW" ]; then
   exit 1
 fi
 
-# 4. Extraire un resume compact des CVE (avec python3 si disponible, sinon fallback grep)
-if command -v python3 >/dev/null 2>&1; then
-  VULN_SUMMARY=$(python3 -c '
+VULN_SUMMARY=$(python3 -c '
 import json, sys
 try:
     data = json.load(sys.stdin)
-    hits = data.get("hits", {}).get("hits", [])
     if data.get("error"):
         print("INDEXER_ERROR:", json.dumps(data["error"]))
         sys.exit(0)
+    hits = data.get("hits", {}).get("hits", [])
     lines = []
     for h in hits[:100]:
         src = h.get("_source", {})
@@ -76,17 +71,14 @@ try:
         vuln = src.get("vulnerability", {})
         pkg = src.get("package", {})
         lines.append(
-            f"agent_id={agent.get(\"id\",\"?\")} agent_name={agent.get(\"name\",\"?\")} "
-            f"cve={vuln.get(\"id\",\"?\")} sev={vuln.get(\"severity\",\"?\")} "
-            f"pkg={pkg.get(\"name\",\"?\")} ver={pkg.get(\"version\",\"?\")}"
+            f"agent_id={agent.get(\"id\", \"?\")} agent_name={agent.get(\"name\", \"?\")} "
+            f"cve={vuln.get(\"id\", \"?\")} sev={vuln.get(\"severity\", \"?\")} "
+            f"pkg={pkg.get(\"name\", \"?\")} ver={pkg.get(\"version\", \"?\")}"
         )
     print("\n".join(lines))
 except Exception as e:
     print("PARSE_ERROR:", str(e))
-' <<< "$VULN_RAW")
-else
-  VULN_SUMMARY=$(printf '%s' "$VULN_RAW" | grep -oE '"id":"CVE-[^"]+"|"severity":"Critical"' | head -n 40 || true)
-fi
+' <<< "$VULN_RAW" 2>&1)
 
 if [ -z "$VULN_SUMMARY" ] || printf '%s' "$VULN_SUMMARY" | grep -qE "^(INDEXER_ERROR|PARSE_ERROR):"; then
   log_line "Aucune CVE $SEVERITY_FILTER exploitable retournee (${VULN_SUMMARY:-vide})."
@@ -94,7 +86,6 @@ if [ -z "$VULN_SUMMARY" ] || printf '%s' "$VULN_SUMMARY" | grep -qE "^(INDEXER_E
   exit 0
 fi
 
-# 5. Envoyer le resume a OpenRouter pour obtenir la decision de remediation
 PROMPT_TEXT="Voici les agents Wazuh :\n${AGENTS_LIST}\n\nVoici les vulnerabilites (${SEVERITY_FILTER}) depuis wazuh-states-vulnerabilities-* :\n${VULN_SUMMARY}\n\nDonne une decision courte et actionnable par agent (ex: apt_upgrade, windows_update, defender_update, none) sur une seule ligne."
 
 PAYLOAD=$(python3 -c '
@@ -109,7 +100,7 @@ print(json.dumps({
     ],
     "temperature": 0.1
 }))
-' "$MODEL" "$PROMPT_TEXT" 2>/dev/null || printf '{"model":"%s","messages":[{"role":"user","content":"Analyse les CVE critiques Wazuh et donne les actions par agent."}]}' "$MODEL")
+' "$MODEL" "$PROMPT_TEXT")
 
 RESPONSE=$(curl -s -X POST "https://openrouter.ai/api/v1/chat/completions" \
   -H "Authorization: Bearer $OPENROUTER_API_KEY" \
@@ -127,7 +118,7 @@ try:
         print(msg)
 except Exception as e:
     print("RESPONSE_PARSE_ERROR: " + str(e))
-' <<< "$RESPONSE" 2>/dev/null || printf '%s' "$RESPONSE")
+' <<< "$RESPONSE")
 
 log_line "Decision -> $DECISION"
 log_line "=== Fin traitement ==="
