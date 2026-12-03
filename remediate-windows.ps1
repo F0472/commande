@@ -26,8 +26,14 @@ try {
 
 $ArDir = "C:\Program Files (x86)\ossec-agent\active-response\bin"
 if (Test-Path $ArDir) {
-    Copy-Item -Path $PSCommandPath -Destination "$ArDir\remediate-windows.ps1" -Force
-    "[$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')] Copie vers $ArDir\remediate-windows.ps1 effectuee" | Tee-Object -FilePath $LogFile -Append
+    $TargetPs1 = "$ArDir\remediate-windows.ps1"
+    $TargetCmd = "$ArDir\run-remediate-windows.cmd"
+    if ($PSCommandPath -and (Test-Path $PSCommandPath)) {
+        Copy-Item -Path $PSCommandPath -Destination $TargetPs1 -Force
+    }
+    $CmdContent = "@echo off`r`npowershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$TargetPs1`" >> `"$LogFile`" 2>&1`r`nexit /b 0`r`n"
+    Set-Content -Path $TargetCmd -Value $CmdContent -Encoding ASCII
+    "[$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')] Lanceur et script prets dans $ArDir" | Tee-Object -FilePath $LogFile -Append
 }
 
 "[$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')] === Fin remediation Windows ===" | Tee-Object -FilePath $LogFile -Append
