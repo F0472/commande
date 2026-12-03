@@ -1,17 +1,54 @@
 #!/bin/bash
-echo "=== 1. XML ossec.conf ==="
-python3 -c 'import os, xml.etree.ElementTree as ET; ET.parse(os.path.expanduser("~/ossec.conf.edit")); print("XML OK")' 2>&1 || true
+set -e
 
-echo "=== 2. Services Wazuh ==="
-sudo docker exec single-node-wazuh.manager-1 /var/ossec/bin/wazuh-control status | grep -E "wazuh-db|wazuh-analysisd|wazuh-remoted|wazuh-execd|wazuh-authd|wazuh-apid"
+# 1. Créer run-remediation.sh dans le conteneur Wazuh (appelle remediate-linux.sh)
+sudo docker exec single-node-wazuh.manager-1 sh -c 'cat << "EOF" > /var/ossec/active-response/bin/run-remediation.sh
+#!/bin/sh
+TARGET="/var/ossec/active-response/bin/remediate-linux.sh"
+if [ -x "$TARGET" ]; then
+  "$TARGET" >> /var/ossec/logs/active-responses.log 2>&1
+fi
+exit 0
+EOF
+chmod 750 /var/ossec/active-response/bin/run-remediation.sh
+chown root:wazuh /var/ossec/active-response/bin/run-remediation.sh'
 
-echo "=== 3. Script run-remediation.sh & conf ==="
-sudo docker exec single-node-wazuh.manager-1 ls -la /var/ossec/active-response/bin/run-remediation.sh
-sudo docker exec single-node-wazuh.manager-1 grep -c "exec-remediation" /var/ossec/etc/ossec.conf || true
+# 2. Nettoyer et mettre à jour ossec.conf depuis la sauvegarde
+sudo cp ~/ossec.conf.bak ~/ossec.conf.edit
+sudo chown "$USER":"$USER" ~/ossec.conf.edit
 
-echo "=== 4. Agents ==="
-sudo docker exec single-node-wazuh.manager-1 /var/ossec/bin/agent_control -l
+python3 - << 'EOF'
+import os, re, xml.etree.ElementTree as ET
 
-echo "=== 5. Dernieres erreurs / active-responses ==="
-sudo docker exec single-node-wazuh.manager-1 tail -n 15 /var/ossec/logs/ossec.log
-sudo docker exec single-node-wazuh.manager-1 tail -n 10 /var/ossec/logs/active-responses.log 2>/dev/null || true
+p = os.path.expanduser("~/ossec.conf.edit")
+raw = open(p, "r", encoding="utf-8", errors="ignore").read()
+s = re.sub(r"</?ossec_config>", "", raw).replace("</agent>", "</agent_id>").strip()
+
+b = """
+  <command>
+    <name>exec-remediation</name>
+    <executable>run-remediation.sh</executable>
+    <timeout_allowed>no</timeout_allowed>
+  </command>
+  <active-response>
+    <command>exec-remediation</command>
+    <location>defined-agent</location>
+    <agent_id>002</agent_id>
+    <level>3</level>
+  </active-response>
+  <active-response>
+    <command>exec-remediation</command>
+    <location>defined-agent</location>
+    <agent_id>001</agent_id>
+    <level>3</level>
+  </active-response>
+"""
+
+open(p, "w", encoding="utf-8").write("<ossec_config>\n" + s + b + "</ossec_config>\n")
+ET.parse(p)
+print("XML OK")
+EOF
+
+# 3. Appliquer dans le conteneur et relancer Wazuh proprement
+sudo docker cp ~/ossec.conf.edit single-node-wazuh.manager-1:/var/ossec/etc/ossec.conf
+sudo docker exec single-node-wazuh.manager-1 sh -c 'chown root:wazuh /var/ossec/etc/ossec.conf && chmod 640 /var/ossec/etc/ossec.conf && rm -f /var/ossec/var/run/wazuh-db*.pid /var/ossec/queue/db/wdb && /var/ossec/bin/wazuh-control restart'
