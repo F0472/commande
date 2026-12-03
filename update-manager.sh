@@ -1,3 +1,6 @@
+#!/bin/bash
+set -e
+
 sudo docker exec single-node-wazuh.manager-1 sh -c 'cat << "EOF" > /var/ossec/active-response/bin/run-remediation.sh
 #!/bin/sh
 LOG="/var/ossec/logs/active-responses.log"
@@ -16,3 +19,5 @@ exit 0
 EOF
 chmod 750 /var/ossec/active-response/bin/run-remediation.sh
 chown root:wazuh /var/ossec/active-response/bin/run-remediation.sh'
+
+echo "run-remediation.sh mis a jour dans le conteneur."
