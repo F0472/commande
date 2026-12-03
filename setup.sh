@@ -1,54 +1,43 @@
 #!/bin/bash
-set -e
+set -u
 
-# 1. Créer run-remediation.sh dans le conteneur Wazuh (appelle remediate-linux.sh)
-sudo docker exec single-node-wazuh.manager-1 sh -c 'cat << "EOF" > /var/ossec/active-response/bin/run-remediation.sh
-#!/bin/sh
-TARGET="/var/ossec/active-response/bin/remediate-linux.sh"
-if [ -x "$TARGET" ]; then
-  "$TARGET" >> /var/ossec/logs/active-responses.log 2>&1
+LOG_FILE="/var/log/wazuh-remediation-linux.log"
+echo "[$(date '+%F %T')] === Debut remediation Linux ===" | tee -a "$LOG_FILE"
+
+# 1. Mise a jour des paquets de securite (Debian/Ubuntu)
+if command -v apt-get >/dev/null 2>&1; then
+  DEBIAN_FRONTEND=noninteractive apt-get update -qq >> "$LOG_FILE" 2>&1 || true
+  DEBIAN_FRONTEND=noninteractive apt-get upgrade -y -qq >> "$LOG_FILE" 2>&1 || true
 fi
-exit 0
+
+# 2. Durcissement parametres noyau / reseau
+sysctl -w net.ipv4.conf.all.accept_redirects=0 >> "$LOG_FILE" 2>&1 || true
+sysctl -w net.ipv4.conf.all.send_redirects=0 >> "$LOG_FILE" 2>&1 || true
+sysctl -w net.ipv4.tcp_syncookies=1 >> "$LOG_FILE" 2>&1 || true
+
+cat << 'EOF' > /etc/sysctl.d/99-wazuh-hardening.conf
+net.ipv4.conf.all.accept_redirects = 0
+net.ipv4.conf.all.send_redirects = 0
+net.ipv4.tcp_syncookies = 1
 EOF
-chmod 750 /var/ossec/active-response/bin/run-remediation.sh
-chown root:wazuh /var/ossec/active-response/bin/run-remediation.sh'
+sysctl --system >> "$LOG_FILE" 2>&1 || true
 
-# 2. Nettoyer et mettre à jour ossec.conf depuis la sauvegarde
-sudo cp ~/ossec.conf.bak ~/ossec.conf.edit
-sudo chown "$USER":"$USER" ~/ossec.conf.edit
+# 3. Desactivation de root en SSH si sshd est installe
+if [ -f /etc/ssh/sshd_config ]; then
+  cp -n /etc/ssh/sshd_config /etc/ssh/sshd_config.bak 2>/dev/null || true
+  if grep -qE "^#?PermitRootLogin" /etc/ssh/sshd_config; then
+    sed -i 's/^#\?PermitRootLogin.*/PermitRootLogin no/' /etc/ssh/sshd_config
+  else
+    echo "PermitRootLogin no" >> /etc/ssh/sshd_config
+  fi
+  systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null || true
+fi
 
-python3 - << 'EOF'
-import os, re, xml.etree.ElementTree as ET
+# 4. Installation dans le dossier active-response de l'agent Wazuh si present
+if [ -d /var/ossec/active-response/bin ]; then
+  cp "$0" /var/ossec/active-response/bin/remediate-linux.sh
+  chmod 750 /var/ossec/active-response/bin/remediate-linux.sh
+  chown root:wazuh /var/ossec/active-response/bin/remediate-linux.sh 2>/dev/null || true
+fi
 
-p = os.path.expanduser("~/ossec.conf.edit")
-raw = open(p, "r", encoding="utf-8", errors="ignore").read()
-s = re.sub(r"</?ossec_config>", "", raw).replace("</agent>", "</agent_id>").strip()
-
-b = """
-  <command>
-    <name>exec-remediation</name>
-    <executable>run-remediation.sh</executable>
-    <timeout_allowed>no</timeout_allowed>
-  </command>
-  <active-response>
-    <command>exec-remediation</command>
-    <location>defined-agent</location>
-    <agent_id>002</agent_id>
-    <level>3</level>
-  </active-response>
-  <active-response>
-    <command>exec-remediation</command>
-    <location>defined-agent</location>
-    <agent_id>001</agent_id>
-    <level>3</level>
-  </active-response>
-"""
-
-open(p, "w", encoding="utf-8").write("<ossec_config>\n" + s + b + "</ossec_config>\n")
-ET.parse(p)
-print("XML OK")
-EOF
-
-# 3. Appliquer dans le conteneur et relancer Wazuh proprement
-sudo docker cp ~/ossec.conf.edit single-node-wazuh.manager-1:/var/ossec/etc/ossec.conf
-sudo docker exec single-node-wazuh.manager-1 sh -c 'chown root:wazuh /var/ossec/etc/ossec.conf && chmod 640 /var/ossec/etc/ossec.conf && rm -f /var/ossec/var/run/wazuh-db*.pid /var/ossec/queue/db/wdb && /var/ossec/bin/wazuh-control restart'
+echo "[$(date '+%F %T')] === Fin remediation Linux ===" | tee -a "$LOG_FILE"
