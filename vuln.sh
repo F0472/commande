@@ -69,67 +69,123 @@ log() {
   printf '%s\n' "$line" >> "$LOG_FILE"
 }
 
-prepare_prerequisites() {
-  log "=== PRE-CHECKS & AUTO-REPARATION ==="
+verify_and_fix_ossec() {
+  log "=== VERIFICATION & CORRECTION OSSEC / ACTIVE RESPONSE ==="
 
   if [ -z "$OPENROUTER_API_KEY" ] && command -v docker >/dev/null 2>&1; then
     OPENROUTER_API_KEY="$(docker exec "$WAZUH_CONTAINER" grep -oE 'sk-or-[A-Za-z0-9_-]+' "$KEY_SOURCE_FILE" 2>/dev/null | head -n 1 || true)"
   fi
   log "Cle OpenRouter : $([ -n "$OPENROUTER_API_KEY" ] && echo "OK" || echo "ABSENTE")"
 
-  if [ "$AUTO_FIX_OSSEC" = "1" ] && command -v docker >/dev/null 2>&1; then
-    if docker ps --format '{{.Names}}' | grep -q "^${WAZUH_CONTAINER}$"; then
-      if ! docker exec "$WAZUH_CONTAINER" grep -q "<name>${ACTIVE_RESPONSE_CMD}</name>" /var/ossec/etc/ossec.conf 2>/dev/null; then
-        chosen_exec="$AR_EXECUTABLE"
-        if ! docker exec "$WAZUH_CONTAINER" test -x "/var/ossec/active-response/bin/${chosen_exec}" 2>/dev/null; then
-          fallback_exec="$(docker exec "$WAZUH_CONTAINER" sh -c 'for f in /var/ossec/active-response/bin/*; do [ -f "$f" ] && [ -x "$f" ] && basename "$f" && break; done' 2>/dev/null || true)"
-          if [ -n "$fallback_exec" ]; then
-            chosen_exec="$fallback_exec"
-          fi
-        fi
+  if ! command -v docker >/dev/null 2>&1 || ! docker ps --format '{{.Names}}' | grep -q "^${WAZUH_CONTAINER}$"; then
+    log "Conteneur ${WAZUH_CONTAINER} non actif : verification ossec.conf ignoree"
+    log "=== FIN VERIFICATION OSSEC ==="
+    return 0
+  fi
 
-        log "Commande ${ACTIVE_RESPONSE_CMD} absente de ossec.conf -> ajout automatique (executable=${chosen_exec})"
-        docker exec "$WAZUH_CONTAINER" cp -a /var/ossec/etc/ossec.conf /tmp/ossec.conf.bak 2>/dev/null || true
-        docker exec -i "$WAZUH_CONTAINER" python3 - "$ACTIVE_RESPONSE_CMD" "$chosen_exec" <<'PYEOF'
-import sys
-
-cmd_name, exec_name = sys.argv[1], sys.argv[2]
-path = "/var/ossec/etc/ossec.conf"
-txt = open(path, encoding="utf-8").read()
-
-block = f"""
-  <command>
-    <name>{cmd_name}</name>
-    <executable>{exec_name}</executable>
-    <timeout_allowed>yes</timeout_allowed>
-  </command>
-
-  <active-response>
-    <command>{cmd_name}</command>
-    <location>local</location>
-  </active-response>
-"""
-
-if f"<name>{cmd_name}</name>" not in txt and "</ossec_config>" in txt:
-    txt = txt.replace("</ossec_config>", block + "\n</ossec_config>", 1)
-    open(path, "w", encoding="utf-8").write(txt)
-PYEOF
-        docker restart "$WAZUH_CONTAINER" >/dev/null 2>&1 || true
-        sleep 5
-        log "Conteneur ${WAZUH_CONTAINER} redemarre apres mise a jour de ossec.conf"
-      else
-        log "Commande ${ACTIVE_RESPONSE_CMD} deja presente dans ossec.conf : OK"
-      fi
-    else
-      log "Conteneur ${WAZUH_CONTAINER} non actif : verification ossec.conf ignoree"
+  chosen_exec="$AR_EXECUTABLE"
+  if ! docker exec "$WAZUH_CONTAINER" test -x "/var/ossec/active-response/bin/${chosen_exec}" 2>/dev/null; then
+    fallback_exec="$(docker exec "$WAZUH_CONTAINER" sh -c 'for f in /var/ossec/active-response/bin/*; do [ -f "$f" ] && [ -x "$f" ] && basename "$f" && break; done' 2>/dev/null || true)"
+    if [ -n "$fallback_exec" ]; then
+      chosen_exec="$fallback_exec"
     fi
   fi
 
-  log "=== FIN PRE-CHECKS ==="
+  docker exec "$WAZUH_CONTAINER" cp -a /var/ossec/etc/ossec.conf /tmp/ossec.conf.bak 2>/dev/null || true
+
+  fix_status="$(docker exec -i "$WAZUH_CONTAINER" python3 - "$ACTIVE_RESPONSE_CMD" "$chosen_exec" <<'PYEOF'
+import re, sys, xml.etree.ElementTree as ET
+
+cmd_name, exec_name = sys.argv[1], sys.argv[2]
+path = "/var/ossec/etc/ossec.conf"
+bak = "/tmp/ossec.conf.bak"
+
+orig = open(path, encoding="utf-8").read()
+txt = orig
+changed = False
+
+# 1. S'assurer que <command> existe avec <name> et <executable>
+cmd_pattern = re.compile(
+    rf"<command>\s*<name>{re.escape(cmd_name)}</name>.*?</command>",
+    re.DOTALL,
+)
+cmd_block = (
+    f"  <command>\n"
+    f"    <name>{cmd_name}</name>\n"
+    f"    <executable>{exec_name}</executable>\n"
+    f"    <timeout_allowed>yes</timeout_allowed>\n"
+    f"  </command>"
+)
+
+if not cmd_pattern.search(txt):
+    if "</ossec_config>" in txt:
+        txt = txt.replace("</ossec_config>", cmd_block + "\n\n</ossec_config>", 1)
+        changed = True
+
+# 2. S'assurer que <active-response> existe avec <name> et <command>
+ar_pattern = re.compile(
+    rf"<active-response>.*?<command>{re.escape(cmd_name)}</command>.*?</active-response>",
+    re.DOTALL,
+)
+ar_block = (
+    f"  <active-response>\n"
+    f"    <name>{cmd_name}</name>\n"
+    f"    <command>{cmd_name}</command>\n"
+    f"    <location>local</location>\n"
+    f"  </active-response>"
+)
+
+m = ar_pattern.search(txt)
+if not m:
+    if "</ossec_config>" in txt:
+        txt = txt.replace("</ossec_config>", ar_block + "\n\n</ossec_config>", 1)
+        changed = True
+else:
+    ar_txt = m.group(0)
+    if f"<name>{cmd_name}</name>" not in ar_txt:
+        new_ar_txt = ar_txt.replace(
+            "<active-response>",
+            f"<active-response>\n    <name>{cmd_name}</name>",
+            1,
+        )
+        txt = txt[:m.start()] + new_ar_txt + txt[m.end():]
+        changed = True
+
+if changed:
+    open(path, "w", encoding="utf-8").write(txt)
+    try:
+        ET.parse(path)
+        print("UPDATED_VALID")
+    except Exception as e:
+        try:
+            open(path, "w", encoding="utf-8").write(open(bak, encoding="utf-8").read())
+        except Exception:
+            pass
+        print(f"INVALID_XML_RESTORED:{e}")
+else:
+    try:
+        ET.parse(path)
+        print("ALREADY_OK_VALID")
+    except Exception as e:
+        print(f"ALREADY_OK_XML_WARN:{e}")
+PYEOF
+)"
+
+  log "Etat ossec.conf (${ACTIVE_RESPONSE_CMD}) :${fix_status}"
+
+  if printf '%s' "$fix_status" | grep -q "^UPDATED_VALID"; then
+    if [ "${AUTO_FIX_OSSEC}" = "1" ]; then
+      docker restart "$WAZUH_CONTAINER" >/dev/null 2>&1 || true
+      sleep 5
+      log "Conteneur ${WAZUH_CONTAINER} redemarre apres correction de ossec.conf"
+    fi
+  fi
+
+  log "=== FIN VERIFICATION OSSEC ==="
 }
 
 log "=== Debut analyse CVE Wazuh Indexer (9200) via OpenRouter ==="
-prepare_prerequisites
+verify_and_fix_ossec
 log "CONFIG: KEY_SET=$([ -n "$OPENROUTER_API_KEY" ] && echo yes || echo no) | DRY_RUN=${DRY_RUN} | CONTAINER=${WAZUH_CONTAINER} \vert{} CMD=${ACTIVE_RESPONSE_CMD}"
 
 agg_json='{"size":0,"aggs":{"sev":{"terms":{"field":"vulnerability.severity","size":10}}}}'
