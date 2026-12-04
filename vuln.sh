@@ -7,7 +7,7 @@ import sys
 p = sys.argv[1]
 raw = open(p, "rb").read()
 txt = raw.decode("utf-8", errors="ignore")
-clean = txt.replace("\r", "").replace("\\\\vert{}", "|").replace("\\vert{}", "|").replace("\x16", "|").replace("\\\\%", "%").replace("\\%", "%")
+clean = txt.replace("\r", "").replace("\\vert{}", "|").replace("\x16", "|").replace("\\%", "%")
 if clean != txt:
     open(p, "w", encoding="utf-8").write(clean)
     sys.exit(10)
@@ -60,56 +60,8 @@ log() {
   printf '%s\n' "$line" >> "$LOG_FILE"
 }
 
-run_full_tests() {
-  log "=== DEBUT SUITE DE TESTS ==="
-  log "TEST 0 - ENV: DRY_RUN=${DRY_RUN} \vert{} MODEL=${OPENROUTER_MODEL} | CONTAINER=${WAZUH_CONTAINER} \vert{} CMD=${ACTIVE_RESPONSE_CMD} | KEY_SET=$([ -n "$OPENROUTER_API_KEY" ] && echo yes || echo no)"
-
-  if command -v docker >/dev/null 2>&1 && docker ps --format '{{.Names}}' | grep -q "^${WAZUH_CONTAINER}$"; then
-    log "TEST 1 - DOCKER: conteneur ${WAZUH_CONTAINER} ACTIF"
-
-    agents_out="$(docker exec "$WAZUH_CONTAINER" /var/ossec/bin/agent_control -l 2>&1 || true)"
-    log "TEST 2 - AGENTS (agent_control -l):"
-    printf '%s\n' "$agents_out" | while IFS= read -r l; do
-      [ -n "$l" ] && log "  [AGENTS] $l"
-    done
-
-    ar_bin_out="$(docker exec "$WAZUH_CONTAINER" ls -la /var/ossec/active-response/bin/ 2>&1 || true)"
-    log "TEST 3 - AR BIN (/var/ossec/active-response/bin/):"
-    printf '%s\n' "$ar_bin_out" | while IFS= read -r l; do
-      [ -n "$l" ] && log "  [AR_BIN] $l"
-    done
-
-    ossec_match="$(docker exec "$WAZUH_CONTAINER" grep -n -C 4 -E "custom-cve-remediate|active-response|<command>" /var/ossec/etc/ossec.conf 2>&1 || true)"
-    log "TEST 4 - OSSEC.CONF (active-response / command):"
-    if [ -n "$ossec_match" ]; then
-      printf '%s\n' "$ossec_match" | head -n 45 | while IFS= read -r l; do
-        log "  [OSSEC_CONF] $l"
-      done
-    else
-      log "  [OSSEC_CONF] AUCUNE correspondance trouvee"
-    fi
-
-    ar_test_out="$(docker exec "$WAZUH_CONTAINER" /var/ossec/bin/agent_control -b apt_upgrade -f "$ACTIVE_RESPONSE_CMD" -u 002 2>&1)"
-    ar_test_rc=$?
-    log "TEST 5 - AGENT_CONTROL DIRECT (rc=${ar_test_rc}):${ar_test_out}"
-
-    ossec_log_tail="$(docker exec "$WAZUH_CONTAINER" tail -n 15 /var/ossec/logs/ossec.log 2>&1 || true)"
-    log "TEST 6 - OSSEC.LOG (15 dernieres lignes):"
-    printf '%s\n' "$ossec_log_tail" | while IFS= read -r l; do
-      [ -n "$l" ] && log "  [OSSEC_LOG] $l"
-    done
-  else
-    log "TEST 1 - DOCKER: conteneur ${WAZUH_CONTAINER} NON TROUVE ou docker indisponible"
-  fi
-
-  or_net_code="$(curl -k -sS -o /dev/null -w '%{http_code}' --max-time 8 https://openrouter.ai/api/v1/models 2>&1 || true)"
-  log "TEST 7 - RESEAU OPENROUTER (/api/v1/models): http_code=${or_net_code}"
-
-  log "=== FIN SUITE DE TESTS ==="
-}
-
 log "=== Debut analyse CVE Wazuh Indexer (9200) via OpenRouter ==="
-run_full_tests
+log "CONFIG: KEY_SET=$([ -n "$OPENROUTER_API_KEY" ] && echo yes || echo no) | DRY_RUN=${DRY_RUN} | CONTAINER=${WAZUH_CONTAINER} \vert{} CMD=${ACTIVE_RESPONSE_CMD}"
 
 agg_json='{"size":0,"aggs":{"sev":{"terms":{"field":"vulnerability.severity","size":10}}}}'
 agg_resp="$(curl -k -sS -u "${INDEXER_USER}:${INDEXER_PASS}" \
@@ -212,6 +164,11 @@ printf '%s' "$clean_decision" | jq -c '.decisions[]' | while IFS= read -r dec; d
   log "Decision -> agent_id=${aid} (${aname}) / action=${act} / raison=${reason}"
 
   if [ "$act" != "none" ] && [ -n "$aid" ] && [ "$aid" != "000" ]; then
+    if ! docker exec "$WAZUH_CONTAINER" grep -q "<name>${ACTIVE_RESPONSE_CMD}</name>" /var/ossec/etc/ossec.conf 2>/dev/null; then
+      log "AVERTISSEMENT : commande ${ACTIVE_RESPONSE_CMD} absente de ossec.conf dans ${WAZUH_CONTAINER} (agent=${aid}, action=${act})"
+      continue
+    fi
+
     ar_out="$(docker exec "$WAZUH_CONTAINER" /var/ossec/bin/agent_control -b "$act" -f "$ACTIVE_RESPONSE_CMD" -u "$aid" 2>&1)"
     ar_rc=$?
     if [ "$ar_rc" -eq 0 ]; then
