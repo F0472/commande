@@ -120,4 +120,3 @@ if [ "$ACTION_001" = "windows_update" ] || [ "$ACTION_001" = "defender_update" ]
 fi
 
 log_line "=== Fin traitement ==="
-cat "$LOG_FILE"
