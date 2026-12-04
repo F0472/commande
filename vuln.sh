@@ -2,7 +2,9 @@
 set -u
 
 for cfg in "/etc/wazuh-vuln.env" "./vuln.env"; do
-  [[ -f "$cfg" ]] && source "$cfg"
+  if [ -f "$cfg" ]; then
+    . "$cfg"
+  fi
 done
 
 INDEXER_URL="${INDEXER_URL:-https://localhost:9200}"
@@ -19,10 +21,15 @@ WAZUH_CONTAINER="${WAZUH_CONTAINER:-single-node-wazuh.manager-1}"
 ACTIVE_RESPONSE_CMD="${ACTIVE_RESPONSE_CMD:-custom-cve-remediate}"
 
 LOG_FILE="${LOG_FILE:-/tmp/wazuh-openrouter-cve.log}"
-touch "$LOG_FILE" 2>/dev/null \vert{}\vert{} { LOG_FILE="/tmp/wazuh-openrouter-cve.log"; touch "$LOG_FILE"; }
+if ! touch "$LOG_FILE" 2>/dev/null; then
+  LOG_FILE="/tmp/wazuh-openrouter-cve.log"
+  touch "$LOG_FILE"
+fi
 
 log() {
-  printf '[%s] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" \vert{} tee -a "$LOG_FILE"
+  msg="$(printf '[%s] %s\n' "$(date '+\%Y-\%m-\%d \%H:\%M:\%S')" "$*")"
+  printf '%s\n' "$msg"
+  printf '%s\n' "$msg" >> "$LOG_FILE"
 }
 
 log "=== Debut analyse CVE Wazuh Indexer (9200) via OpenRouter ==="
@@ -47,7 +54,7 @@ cve_resp="$(curl -k -sS -u "${INDEXER_USER}:${INDEXER_PASS}" \
   -d "{\"size\":50,\"_source\":[\"agent.id\",\"agent.name\",\"vulnerability.id\",\"vulnerability.severity\",\"package.name\"],\"query\":{\"term\":{\"vulnerability.severity\":\"${SEVERITY_TARGET}\"}}}")"
 
 cve_count="$(printf '\%s' "$cve_resp" | jq -r '.hits.hits | length')"
-if [[ "$cve_count" -eq 0 ]]; then
+if [ "$cve_count" -eq 0 ]; then
   log "Aucune CVE ${SEVERITY_TARGET} trouvee dans l'indexer Wazuh."
   log "=== Fin traitement ==="
   exit 0
@@ -56,7 +63,7 @@ fi
 cves_compact="$(printf '\%s' "$cve_resp" | jq -c '[.hits.hits[]._source]')"
 log "Trouve ${cve_count} CVE${SEVERITY_TARGET}."
 
-if [[ "$DRY_RUN" == "1" \vert{}\vert{} -z "$OPENROUTER_API_KEY" ]]; then
+if [ "$DRY_RUN" = "1" ] \vert{}\vert{} [ -z "$OPENROUTER_API_KEY" ]; then
   log "Mode simulation (DRY_RUN=${DRY_RUN}) : aucune action envoyee aux agents."
   printf '%s' "$cves_compact" | jq -c '
     group_by(.agent.id // "unknown") | map({
@@ -88,10 +95,12 @@ or_payload="$(jq -n --arg model "$OPENROUTER_MODEL" --arg content "$prompt_conte
 or_resp="$(curl -sS -X POST "https://openrouter.ai/api/v1/chat/completions" \
   -H "Authorization: Bearer ${OPENROUTER_API_KEY}" \
   -H "Content-Type: application/json" \
-  -d "$or_payload")" || {
-  log "ERREUR : appel OpenRouter en echec."
+  -d "$or_payload")"
+
+if ! printf '%s' "$or_resp" | jq -e '.choices[0].message.content' >/dev/null 2>&1; then
+  log "ERREUR : appel OpenRouter en echec : ${or_resp}"
   exit 1
-}
+fi
 
 raw_decision="$(printf '\%s' "$or_resp" | jq -r '.choices[0].message.content // empty')"
 clean_decision="$(printf '\%s' "$raw_decision" | sed -e 's/^```json[[:space:]]*//' -e 's/^```[[:space:]]*//' -e 's/[[:space:]]*```$//')"
@@ -108,10 +117,12 @@ printf '%s' "$clean_decision" | jq -c '.decisions[]' | while IFS= read -r dec; d
   reason="$(printf '%s' "$dec" | jq -r '.reason // ""')"
   log "Decision -> agent_id=${aid} (${aname}) | action=${act} | raison=${reason}"
 
-  if [[ "$act" != "none" && -n "$aid" && "$aid" != "000" ]]; then
-    docker exec "$WAZUH_CONTAINER" /var/ossec/bin/agent_control -b "$act" -f "$ACTIVE_RESPONSE_CMD" -u "$aid" >/dev/null 2>&1 \
-      && log "Active Response envoye -> agent=${aid} cmd=${ACTIVE_RESPONSE_CMD} arg=${act}" \
-      || log "ERREUR Active Response -> agent=${aid}"
+  if [ "$act" != "none" ] && [ -n "$aid" ] && [ "$aid" != "000" ]; then
+    if docker exec "$WAZUH_CONTAINER" /var/ossec/bin/agent_control -b "$act" -f "$ACTIVE_RESPONSE_CMD" -u "$aid" >/dev/null 2>&1; then
+      log "Active Response envoye -> agent=${aid} cmd=${ACTIVE_RESPONSE_CMD} arg=${act}"
+    else
+      log "ERREUR Active Response -> agent=${aid}"
+    fi
   fi
 done
 
