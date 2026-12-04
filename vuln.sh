@@ -2,17 +2,28 @@
 set -u
 
 if [ "${_VULN_SELF_CLEANED:-0}" != "1" ] && command -v python3 >/dev/null 2>&1 && [ -f "$0" ]; then
-  if python3 -c '
+  if python3 - "$0" <<'PYEOF'
 import sys
+
 p = sys.argv[1]
 raw = open(p, "rb").read()
 txt = raw.decode("utf-8", errors="ignore")
-clean = txt.replace("\r", "").replace("\\vert{}", "|").replace("\x16", "|").replace("\\%", "%")
+
+clean = (
+    txt.replace("\r", "")
+    .replace(r"\\vert{}", "|")
+    .replace(r"\vert{}", "|")
+    .replace("\x16", "|")
+    .replace(r"\\%", "%")
+    .replace(r"\%", "%")
+)
+
 if clean != txt:
     open(p, "w", encoding="utf-8").write(clean)
     sys.exit(10)
 sys.exit(0)
-' "$0"; then
+PYEOF
+  then
     :
   else
     rc=$?
@@ -42,10 +53,8 @@ DRY_RUN="${DRY_RUN:-0}"
 WAZUH_CONTAINER="${WAZUH_CONTAINER:-single-node-wazuh.manager-1}"
 KEY_SOURCE_FILE="${KEY_SOURCE_FILE:-/var/ossec/integrations/custom-openrouter.py}"
 ACTIVE_RESPONSE_CMD="${ACTIVE_RESPONSE_CMD:-custom-cve-remediate}"
-
-if [ -z "$OPENROUTER_API_KEY" ] && command -v docker >/dev/null 2>&1; then
-  OPENROUTER_API_KEY="$(docker exec "$WAZUH_CONTAINER" grep -oE 'sk-or-[A-Za-z0-9_-]+' "$KEY_SOURCE_FILE" 2>/dev/null | head -n 1 || true)"
-fi
+AR_EXECUTABLE="${AR_EXECUTABLE:-run-remediation.sh}"
+AUTO_FIX_OSSEC="${AUTO_FIX_OSSEC:-1}"
 
 LOG_FILE="${LOG_FILE:-/tmp/wazuh-openrouter-cve.log}"
 if ! touch "$LOG_FILE" 2>/dev/null; then
@@ -60,7 +69,67 @@ log() {
   printf '%s\n' "$line" >> "$LOG_FILE"
 }
 
+prepare_prerequisites() {
+  log "=== PRE-CHECKS & AUTO-REPARATION ==="
+
+  if [ -z "$OPENROUTER_API_KEY" ] && command -v docker >/dev/null 2>&1; then
+    OPENROUTER_API_KEY="$(docker exec "$WAZUH_CONTAINER" grep -oE 'sk-or-[A-Za-z0-9_-]+' "$KEY_SOURCE_FILE" 2>/dev/null | head -n 1 || true)"
+  fi
+  log "Cle OpenRouter : $([ -n "$OPENROUTER_API_KEY" ] && echo "OK" || echo "ABSENTE")"
+
+  if [ "$AUTO_FIX_OSSEC" = "1" ] && command -v docker >/dev/null 2>&1; then
+    if docker ps --format '{{.Names}}' | grep -q "^${WAZUH_CONTAINER}$"; then
+      if ! docker exec "$WAZUH_CONTAINER" grep -q "<name>${ACTIVE_RESPONSE_CMD}</name>" /var/ossec/etc/ossec.conf 2>/dev/null; then
+        chosen_exec="$AR_EXECUTABLE"
+        if ! docker exec "$WAZUH_CONTAINER" test -x "/var/ossec/active-response/bin/${chosen_exec}" 2>/dev/null; then
+          fallback_exec="$(docker exec "$WAZUH_CONTAINER" sh -c 'for f in /var/ossec/active-response/bin/*; do [ -f "$f" ] && [ -x "$f" ] && basename "$f" && break; done' 2>/dev/null || true)"
+          if [ -n "$fallback_exec" ]; then
+            chosen_exec="$fallback_exec"
+          fi
+        fi
+
+        log "Commande ${ACTIVE_RESPONSE_CMD} absente de ossec.conf -> ajout automatique (executable=${chosen_exec})"
+        docker exec "$WAZUH_CONTAINER" cp -a /var/ossec/etc/ossec.conf /tmp/ossec.conf.bak 2>/dev/null || true
+        docker exec -i "$WAZUH_CONTAINER" python3 - "$ACTIVE_RESPONSE_CMD" "$chosen_exec" <<'PYEOF'
+import sys
+
+cmd_name, exec_name = sys.argv[1], sys.argv[2]
+path = "/var/ossec/etc/ossec.conf"
+txt = open(path, encoding="utf-8").read()
+
+block = f"""
+  <command>
+    <name>{cmd_name}</name>
+    <executable>{exec_name}</executable>
+    <timeout_allowed>yes</timeout_allowed>
+  </command>
+
+  <active-response>
+    <command>{cmd_name}</command>
+    <location>local</location>
+  </active-response>
+"""
+
+if f"<name>{cmd_name}</name>" not in txt and "</ossec_config>" in txt:
+    txt = txt.replace("</ossec_config>", block + "\n</ossec_config>", 1)
+    open(path, "w", encoding="utf-8").write(txt)
+PYEOF
+        docker restart "$WAZUH_CONTAINER" >/dev/null 2>&1 || true
+        sleep 5
+        log "Conteneur ${WAZUH_CONTAINER} redemarre apres mise a jour de ossec.conf"
+      else
+        log "Commande ${ACTIVE_RESPONSE_CMD} deja presente dans ossec.conf : OK"
+      fi
+    else
+      log "Conteneur ${WAZUH_CONTAINER} non actif : verification ossec.conf ignoree"
+    fi
+  fi
+
+  log "=== FIN PRE-CHECKS ==="
+}
+
 log "=== Debut analyse CVE Wazuh Indexer (9200) via OpenRouter ==="
+prepare_prerequisites
 log "CONFIG: KEY_SET=$([ -n "$OPENROUTER_API_KEY" ] && echo yes || echo no) | DRY_RUN=${DRY_RUN} | CONTAINER=${WAZUH_CONTAINER} \vert{} CMD=${ACTIVE_RESPONSE_CMD}"
 
 agg_json='{"size":0,"aggs":{"sev":{"terms":{"field":"vulnerability.severity","size":10}}}}'
@@ -164,11 +233,6 @@ printf '%s' "$clean_decision" | jq -c '.decisions[]' | while IFS= read -r dec; d
   log "Decision -> agent_id=${aid} (${aname}) / action=${act} / raison=${reason}"
 
   if [ "$act" != "none" ] && [ -n "$aid" ] && [ "$aid" != "000" ]; then
-    if ! docker exec "$WAZUH_CONTAINER" grep -q "<name>${ACTIVE_RESPONSE_CMD}</name>" /var/ossec/etc/ossec.conf 2>/dev/null; then
-      log "AVERTISSEMENT : commande ${ACTIVE_RESPONSE_CMD} absente de ossec.conf dans ${WAZUH_CONTAINER} (agent=${aid}, action=${act})"
-      continue
-    fi
-
     ar_out="$(docker exec "$WAZUH_CONTAINER" /var/ossec/bin/agent_control -b "$act" -f "$ACTIVE_RESPONSE_CMD" -u "$aid" 2>&1)"
     ar_rc=$?
     if [ "$ar_rc" -eq 0 ]; then
