@@ -7,23 +7,8 @@ AR_EXEC="${AR_EXEC:-run-remediation.sh}"
 AGENT_ID="${AGENT_ID:-002}"
 TEST_ACTION="${TEST_ACTION:-apt_upgrade}"
 
-echo "=== FIX FINAL 1303 : ORDRE COMMAND -> ACTIVE-RESPONSE ==="
+echo "=== NETTOYAGE DEFINITIF OSSEC.CONF + TEST AGENT_CONTROL + FALLBACK DIRECT ==="
 
-if ! command -v docker >/dev/null 2>&1; then
-  echo "ERREUR : docker introuvable."
-  exit 1
-fi
-
-status="$(docker inspect -f '{{.State.Status}}' "$WAZUH_CONTAINER" 2>/dev/null || echo "missing")"
-if [ "$status" != "running" ]; then
-  echo "ERREUR : conteneur ${WAZUH_CONTAINER} non actif (${status})."
-  exit 1
-fi
-
-echo "--- 1. Lignes 315 a 355 de /var/ossec/etc/ossec.conf ---"
-docker exec "$WAZUH_CONTAINER" nl -ba /var/ossec/etc/ossec.conf 2>&1 | sed -n '315,355p' || true
-
-echo "--- 2. Nettoyage complet et insertion <command> AVANT <active-response> ---"
 docker exec -i "$WAZUH_CONTAINER" python3 - "$CMD_NAME" "$AR_EXEC" <<'PYEOF'
 import re, sys
 
@@ -35,19 +20,25 @@ txt = raw.decode("utf-8", errors="ignore").replace("\r\n", "\n").replace("\r", "
 
 open("/tmp/ossec.conf.bak", "wb").write(txt.encode("utf-8"))
 
-# Supprimer tous les blocs <active-response> existants qui posent probleme
-txt = re.sub(r"\n?[ \t]*<active-response>.*?</active-response>[ \t]*\n?", "\n", txt, flags=re.DOTALL)
+# 1. Supprimer tout bloc <active-response> qui n'a pas de <command> ou qui concerne cmd_name
+def filter_ar(match):
+    block = match.group(0)
+    if "<command>" not in block or cmd_name in block or "<name>" in block:
+        return "\n"
+    return block
 
-# Supprimer tous les anciens blocs <command> contenant cmd_name
+txt = re.sub(r"\n?[ \t]*<active-response>.*?</active-response>[ \t]*\n?", filter_ar, txt, flags=re.DOTALL)
+
+# 2. Supprimer tout ancien bloc <command> pour cmd_name
 txt = re.sub(
-    rf"\n?[ \t]*<command>(?:(?!</command>).)*?{re.escape(cmd_name)}.*?</command>[ \t]*\n?",
+    rf"\n?[ \t]*<command>(?:(?!</command>).)*?<name>\s*{re.escape(cmd_name)}\s*</name>.*?</command>[ \t]*\n?",
     "\n",
     txt,
     flags=re.DOTALL,
 )
 
-# Toujours declarer <command> AVANT <active-response> dans <ossec_config>
-clean_pair = (
+# 3. Injecter un couple <command> + <active-response> complet avant le dernier </ossec_config>
+valid_pair = (
     "\n  <command>\n"
     f"    <name>{cmd_name}</name>\n"
     f"    <executable>{exec_name}</executable>\n"
@@ -62,21 +53,25 @@ clean_pair = (
 
 idx = txt.rfind("</ossec_config>")
 if idx == -1:
-    print("ERREUR : balise </ossec_config> introuvable")
+    print("ERREUR : </ossec_config> introuvable")
     raise SystemExit(1)
 
-updated = txt[:idx] + clean_pair + "\n" + txt[idx:]
+updated = txt[:idx] + valid_pair + "\n" + txt[idx:]
 open(path, "wb").write(updated.encode("utf-8"))
-print("OK : ossec.conf mis a jour (<command> avant <active-response>).")
+print("OK : ossec.conf nettoye sans blocs <active-response> orphelins.")
 PYEOF
 
-echo "--- 3. Redemarrage de ${WAZUH_CONTAINER} ---"
 docker restart "$WAZUH_CONTAINER"
 sleep 12
-docker ps --filter "name=${WAZUH_CONTAINER}"
 
-echo "--- 4. Dernieres lignes ossec.log (1303 / 1202 / 1230 / analysisd) ---"
-docker exec "$WAZUH_CONTAINER" grep -i -E "1303|1202|1230|${CMD_NAME}|analysisd" /var/ossec/logs/ossec.log 2>&1 | tail -n 25 || true
+echo "--- Verification logs apres 13:31:31 ---"
+docker exec "$WAZUH_CONTAINER" grep -i -E "1303|1281|1202|1230|custom-cve-remediate|Started" /var/ossec/logs/ossec.log 2>&1 | tail -n 20 || true
 
-echo "--- 5. Test agent_control ---"
-docker exec "$WAZUH_CONTAINER" /var/ossec/bin/agent_control -b "$TEST_ACTION" -f "$CMD_NAME" -u "$AGENT_ID" 2>&1 || true
+echo "--- Test agent_control ---"
+if docker exec "$WAZUH_CONTAINER" /var/ossec/bin/agent_control -b "$TEST_ACTION" -f "$CMD_NAME" -u "$AGENT_ID" 2>&1; then
+  echo "SUCCES : agent_control a accepte ${CMD_NAME}."
+else
+  echo "INFO : fallback execution directe du script /var/ossec/active-response/bin/${AR_EXEC}..."
+  docker exec "$WAZUH_CONTAINER" /var/ossec/active-response/bin/"$AR_EXEC" add - "$AGENT_ID" "$TEST_ACTION" 2>&1 || true
+  docker exec "$WAZUH_CONTAINER" tail -n 10 /var/ossec/logs/active-responses.log 2>&1 || true
+fi
