@@ -7,7 +7,7 @@ AR_EXECUTABLE="${AR_EXECUTABLE:-run-remediation.sh}"
 AGENT_ID="${AGENT_ID:-002}"
 TEST_ACTION="${TEST_ACTION:-apt_upgrade}"
 
-echo "=== REPARATION XML SURE OSSEC.CONF ==="
+echo "=== REPARATION XML LIGNE 225 & TEST AGENT_CONTROL ==="
 
 if ! command -v docker >/dev/null 2>&1; then
   echo "ERREUR : docker non disponible."
@@ -29,12 +29,8 @@ if [ "$(docker inspect -f '{{.State.Status}}' "$WAZUH_CONTAINER" 2>/dev/null || 
   exit 1
 fi
 
-if docker exec "$WAZUH_CONTAINER" test -f /tmp/ossec.conf.bak 2>/dev/null; then
-  docker exec "$WAZUH_CONTAINER" cp -a /tmp/ossec.conf.bak /var/ossec/etc/ossec.conf
-  echo "Sauvegarde /tmp/ossec.conf.bak restauree."
-else
-  docker exec "$WAZUH_CONTAINER" cp -a /var/ossec/etc/ossec.conf /tmp/ossec.conf.bak 2>/dev/null || true
-fi
+echo "--- Lignes 215 a 245 de /var/ossec/etc/ossec.conf ---"
+docker exec "$WAZUH_CONTAINER" nl -ba /var/ossec/etc/ossec.conf 2>&1 | sed -n '215,245p' || true
 
 docker exec -i "$WAZUH_CONTAINER" python3 - "$ACTIVE_RESPONSE_CMD" "$AR_EXECUTABLE" <<'PYEOF'
 import re, sys, xml.etree.ElementTree as ET
@@ -46,8 +42,34 @@ bak = "/tmp/ossec.conf.bak"
 raw = open(path, "rb").read().lstrip(b"\xef\xbb\xbf")
 txt = raw.decode("utf-8", errors="ignore").replace("\r\n", "\n").replace("\r", "\n")
 
-txt = re.sub(rf"<command>\s*<name>{re.escape(cmd_name)}</name>.*?</command>\s*", "", txt, flags=re.DOTALL)
-txt = re.sub(rf"<active-response>.*?<command>{re.escape(cmd_name)}</command>.*?</active-response>\s*", "", txt, flags=re.DOTALL)
+# Nettoyer d'eventuels blocs custom-cve-remediate deja presents ou casses
+txt = re.sub(
+    rf"<command>\s*<name>{re.escape(cmd_name)}</name>.*?(?:</command>|$)",
+    "",
+    txt,
+    flags=re.DOTALL,
+)
+txt = re.sub(
+    rf"<active-response>.*?<command>{re.escape(cmd_name)}</command>.*?(?:</active-response>|$)",
+    "",
+    txt,
+    flags=re.DOTALL,
+)
+
+# Fermer une eventuelle balise <command> ouverte sans fermeture pres de la fin
+lines = txt.splitlines()
+open_cmd_idx = None
+for idx, l in enumerate(lines):
+    if "<command>" in l and "</command>" not in l:
+        open_cmd_idx = idx
+    elif "</command>" in l:
+        open_cmd_idx = None
+
+if open_cmd_idx is not None and open_cmd_idx >= 210:
+    has_closing_later = any("</command>" in l for l in lines[open_cmd_idx + 1 :])
+    if not has_closing_later:
+        lines.insert(open_cmd_idx + 1, "  </command>")
+        txt = "\n".join(lines)
 
 block = (
     "\n  <command>\n"
@@ -62,34 +84,21 @@ block = (
     "  </active-response>\n"
 )
 
-idx = txt.rfind("</ossec_config>")
-if idx == -1:
+idx_end = txt.rfind("</ossec_config>")
+if idx_end == -1:
     print("ERREUR: balise </ossec_config> introuvable")
     raise SystemExit(1)
 
-candidate = txt[:idx] + block + "\n" + txt[idx:]
+candidate = txt[:idx_end] + block + "\n" + txt[idx_end:]
 
 try:
     ET.fromstring(candidate)
     open(path, "wb").write(candidate.encode("utf-8"))
-    print("OK: ossec.conf valide (XML unique).")
-except ET.ParseError:
-    try:
-        ET.fromstring("<root>\n" + candidate + "\n</root>")
-        parts = candidate.split("</ossec_config>")
-        head = "</ossec_config>".join(parts[:-1]) + "</ossec_config>"
-        tail = parts[-1]
-        merged = head + "\n" + tail
-        ET.fromstring(merged)
-        open(path, "wb").write(merged.encode("utf-8"))
-        print("OK: plusieurs blocs <ossec_config> fusionnes et valides.")
-    except Exception as e:
-        try:
-            open(path, "wb").write(open(bak, "rb").read())
-        except Exception:
-            pass
-        print("ERREUR: XML invalide, sauvegarde restauree ->", e)
-        raise SystemExit(1)
+    open(bak, "wb").write(candidate.encode("utf-8"))
+    print("OK: XML valide, ossec.conf et /tmp/ossec.conf.bak mis a jour.")
+except ET.ParseError as e:
+    print("ERREUR XML persistante:", e)
+    raise SystemExit(1)
 PYEOF
 
 docker restart "$WAZUH_CONTAINER"
