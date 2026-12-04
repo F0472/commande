@@ -1,6 +1,28 @@
 #!/usr/bin/env bash
 set -u
 
+if [ "${_VULN_SELF_CLEANED:-0}" != "1" ] && command -v python3 >/dev/null 2>&1 && [ -f "$0" ]; then
+  if python3 -c '
+import sys
+p = sys.argv[1]
+raw = open(p, "rb").read()
+txt = raw.decode("utf-8", errors="ignore")
+clean = txt.replace("\r", "").replace("\\vert{}", "|").replace("\x16", "|").replace("\\%", "%")
+if clean != txt:
+    open(p, "w", encoding="utf-8").write(clean)
+    sys.exit(10)
+sys.exit(0)
+' "$0"; then
+    :
+  else
+    rc=$?
+    if [ "$rc" -eq 10 ]; then
+      export _VULN_SELF_CLEANED=1
+      exec bash "$0" "$@"
+    fi
+  fi
+fi
+
 for cfg in "/etc/wazuh-vuln.env" "./vuln.env"; do
   if [ -f "$cfg" ]; then
     . "$cfg"
@@ -27,70 +49,35 @@ if ! touch "$LOG_FILE" 2>/dev/null; then
 fi
 
 log() {
-  msg="$(printf '[%s] %s\n' "$(date '+\%Y-\%m-\%d \%H:\%M:\%S')" "$*")"
-  printf '%s\n' "$msg"
-  printf '%s\n' "$msg" >> "$LOG_FILE"
-}
-
-run_diagnostics() {
-  log "=== DIAGNOSTIC ==="
-  log "ENV: URL=${INDEXER_URL} | INDEX=${INDEX_PATTERN} \vert{} USER=${INDEXER_USER} | SEV=${SEVERITY_TARGET} \vert{} DRY_RUN=${DRY_RUN} | KEY_SET=$([ -n "$OPENROUTER_API_KEY" ] && echo yes || echo no)"
-
-  for cmd in curl jq docker; do
-    if command -v "$cmd" >/dev/null 2>&1; then
-      log "CMD $cmd : OK ($(command -v "$cmd"))"
-    else
-      log "CMD $cmd : ABSENT"
-    fi
-  done
-
-  if command -v docker >/dev/null 2>&1; then
-    if docker ps --format '{{.Names}}' | grep -q "^${WAZUH_CONTAINER}$"; then
-      log "DOCKER container ${WAZUH_CONTAINER} : RUNNING"
-    else
-      log "DOCKER container ${WAZUH_CONTAINER} : NOT RUNNING (containers:$(docker ps --format '{{.Names}}' | tr '\n' ','))"
-    fi
-  fi
-
-  http_code="$(curl -k -sS -o /tmp/indexer_diag_body.txt -w '%{http_code}' \
-    -u "${INDEXER_USER}:${INDEXER_PASS}" \
-    -X POST "${INDEXER_URL}/${INDEX_PATTERN}/_search" \
-    -H 'Content-Type: application/json' \
-    -d '{"size":0,"aggs":{"sev":{"terms":{"field":"vulnerability.severity","size":10}}}}' 2>/tmp/indexer_diag_err.txt)"
-  curl_rc=$?
-
-  log "INDEXER curl_rc=${curl_rc} \vert{} http_code=${http_code}"
-  if [ -s /tmp/indexer_diag_err.txt ]; then
-    log "INDEXER stderr: $(head -c 300 /tmp/indexer_diag_err.txt)"
-  fi
-  if [ -s /tmp/indexer_diag_body.txt ]; then
-    log "INDEXER body (300 chars): $(head -c 300 /tmp/indexer_diag_body.txt)"
-  fi
-  log "=== FIN DIAGNOSTIC ==="
+  ts="$(date '+%Y-%m-%d %H:%M:%S')"
+  line="[${ts}]$*"
+  printf '%s\n' "$line"
+  printf '%s\n' "$line" >> "$LOG_FILE"
 }
 
 log "=== Debut analyse CVE Wazuh Indexer (9200) via OpenRouter ==="
-run_diagnostics
 
+agg_json='{"size":0,"aggs":{"sev":{"terms":{"field":"vulnerability.severity","size":10}}}}'
 agg_resp="$(curl -k -sS -u "${INDEXER_USER}:${INDEXER_PASS}" \
   -X POST "${INDEXER_URL}/${INDEX_PATTERN}/_search" \
-  -H 'Content-Type: application/json' \
-  -d '{"size":0,"aggs":{"sev":{"terms":{"field":"vulnerability.severity","size":10}}}}' 2>&1)"
+  -H "Content-Type: application/json" \
+  -d "$agg_json" 2>&1)"
 
 if ! printf '%s' "$agg_resp" | jq -e '.aggregations.sev.buckets' >/dev/null 2>&1; then
-  log "ERREUR reponse Indexer (json invalide) : $(printf '\%s' "$agg_resp" | head -c 400)"
+  log "ERREUR reponse Indexer : $(printf '\%s' "$agg_resp" | head -c 400)"
   log "=== Fin traitement ==="
   exit 1
 fi
 
 total_docs="$(printf '\%s' "$agg_resp" | jq -r '.hits.total.value // 0')"
-sev_summary="$(printf '\%s' "$agg_resp" | jq -r '[.aggregations.sev.buckets[] | "\(.key)=\(.doc_count)"] | join(", ")')"
-log "Index ${INDEX_PATTERN} : total=${total_docs} \vert{} repartition=[${sev_summary}]"
+sev_summary="$(printf '\%s' "$agg_resp" | jq -r '[.aggregations.sev.buckets[] | (.key + "=" + (.doc_count | tostring))] | join(", ")')"
+log "Index ${INDEX_PATTERN} : total=${total_docs} / repartition=[${sev_summary}]"
 
+cve_query="{\"size\":50,\"_source\":[\"agent.id\",\"agent.name\",\"vulnerability.id\",\"vulnerability.severity\",\"package.name\"],\"query\":{\"term\":{\"vulnerability.severity\":\"${SEVERITY_TARGET}\"}}}"
 cve_resp="$(curl -k -sS -u "${INDEXER_USER}:${INDEXER_PASS}" \
   -X POST "${INDEXER_URL}/${INDEX_PATTERN}/_search" \
-  -H 'Content-Type: application/json' \
-  -d "{\"size\":50,\"_source\":[\"agent.id\",\"agent.name\",\"vulnerability.id\",\"vulnerability.severity\",\"package.name\"],\"query\":{\"term\":{\"vulnerability.severity\":\"${SEVERITY_TARGET}\"}}}")"
+  -H "Content-Type: application/json" \
+  -d "$cve_query" 2>&1)"
 
 if ! printf '%s' "$cve_resp" | jq -e '.hits.hits' >/dev/null 2>&1; then
   log "ERREUR requete CVE : $(printf '\%s' "$cve_resp" | head -c 400)"
@@ -168,7 +155,7 @@ printf '%s' "$clean_decision" | jq -c '.decisions[]' | while IFS= read -r dec; d
   aname="$(printf '%s' "$dec" | jq -r '.agent_name // ""')"
   act="$(printf '%s' "$dec" | jq -r '.action // "none"')"
   reason="$(printf '%s' "$dec" | jq -r '.reason // ""')"
-  log "Decision -> agent_id=${aid} (${aname}) | action=${act} | raison=${reason}"
+  log "Decision -> agent_id=${aid} (${aname}) / action=${act} / raison=${reason}"
 
   if [ "$act" != "none" ] && [ -n "$aid" ] && [ "$aid" != "000" ]; then
     if docker exec "$WAZUH_CONTAINER" /var/ossec/bin/agent_control -b "$act" -f "$ACTIVE_RESPONSE_CMD" -u "$aid" >/dev/null 2>&1; then
