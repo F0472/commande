@@ -7,7 +7,7 @@ AR_EXEC="${AR_EXEC:-run-remediation.sh}"
 AGENT_ID="${AGENT_ID:-002}"
 TEST_ACTION="${TEST_ACTION:-apt_upgrade}"
 
-echo "=== NETTOYAGE GLOBAL 1303 : ${CMD_NAME} ==="
+echo "=== FIX FINAL 1303 : ORDRE COMMAND -> ACTIVE-RESPONSE ==="
 
 if ! command -v docker >/dev/null 2>&1; then
   echo "ERREUR : docker introuvable."
@@ -20,10 +20,10 @@ if [ "$status" != "running" ]; then
   exit 1
 fi
 
-echo "--- 1. Occurrences de ${CMD_NAME} et <active-response> dans ossec.conf ---"
-docker exec "$WAZUH_CONTAINER" grep -n -E "${CMD_NAME}|<active-response>|</active-response>" /var/ossec/etc/ossec.conf 2>&1 || true
+echo "--- 1. Lignes 315 a 355 de /var/ossec/etc/ossec.conf ---"
+docker exec "$WAZUH_CONTAINER" nl -ba /var/ossec/etc/ossec.conf 2>&1 | sed -n '315,355p' || true
 
-echo "--- 2. Suppression de tous les blocs lies a ${CMD_NAME} et reinsertion unique ---"
+echo "--- 2. Nettoyage complet et insertion <command> AVANT <active-response> ---"
 docker exec -i "$WAZUH_CONTAINER" python3 - "$CMD_NAME" "$AR_EXEC" <<'PYEOF'
 import re, sys
 
@@ -35,24 +35,19 @@ txt = raw.decode("utf-8", errors="ignore").replace("\r\n", "\n").replace("\r", "
 
 open("/tmp/ossec.conf.bak", "wb").write(txt.encode("utf-8"))
 
-# Supprimer tout bloc <command> contenant cmd_name
+# Supprimer tous les blocs <active-response> existants qui posent probleme
+txt = re.sub(r"\n?[ \t]*<active-response>.*?</active-response>[ \t]*\n?", "\n", txt, flags=re.DOTALL)
+
+# Supprimer tous les anciens blocs <command> contenant cmd_name
 txt = re.sub(
-    rf"<command>(?:(?!</command>).)*?{re.escape(cmd_name)}.*?</command>",
-    "",
+    rf"\n?[ \t]*<command>(?:(?!</command>).)*?{re.escape(cmd_name)}.*?</command>[ \t]*\n?",
+    "\n",
     txt,
     flags=re.DOTALL,
 )
 
-# Supprimer tout bloc <active-response> contenant cmd_name ou une balise <name>
-def drop_bad_ar(m):
-    b = m.group(0)
-    if cmd_name in b or "<name>" in b:
-        return ""
-    return b
-
-txt = re.sub(r"<active-response>.*?</active-response>", drop_bad_ar, txt, flags=re.DOTALL)
-
-clean_block = (
+# Toujours declarer <command> AVANT <active-response> dans <ossec_config>
+clean_pair = (
     "\n  <command>\n"
     f"    <name>{cmd_name}</name>\n"
     f"    <executable>{exec_name}</executable>\n"
@@ -70,18 +65,18 @@ if idx == -1:
     print("ERREUR : balise </ossec_config> introuvable")
     raise SystemExit(1)
 
-updated = txt[:idx] + clean_block + "\n" + txt[idx:]
+updated = txt[:idx] + clean_pair + "\n" + txt[idx:]
 open(path, "wb").write(updated.encode("utf-8"))
-print("OK : ossec.conf mis a jour avec un bloc unique pour", cmd_name)
+print("OK : ossec.conf mis a jour (<command> avant <active-response>).")
 PYEOF
 
 echo "--- 3. Redemarrage de ${WAZUH_CONTAINER} ---"
 docker restart "$WAZUH_CONTAINER"
-sleep 10
+sleep 12
 docker ps --filter "name=${WAZUH_CONTAINER}"
 
-echo "--- 4. Dernieres erreurs 1303 / 1202 / 1230 dans ossec.log ---"
-docker exec "$WAZUH_CONTAINER" grep -i -E "1303|1202|1230|${CMD_NAME}" /var/ossec/logs/ossec.log 2>&1 | tail -n 20 || true
+echo "--- 4. Dernieres lignes ossec.log (1303 / 1202 / 1230 / analysisd) ---"
+docker exec "$WAZUH_CONTAINER" grep -i -E "1303|1202|1230|${CMD_NAME}|analysisd" /var/ossec/logs/ossec.log 2>&1 | tail -n 25 || true
 
 echo "--- 5. Test agent_control ---"
 docker exec "$WAZUH_CONTAINER" /var/ossec/bin/agent_control -b "$TEST_ACTION" -f "$CMD_NAME" -u "$AGENT_ID" 2>&1 || true
