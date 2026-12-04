@@ -2,13 +2,16 @@
 set -u
 
 WAZUH_CONTAINER="${WAZUH_CONTAINER:-single-node-wazuh.manager-1}"
-CMD_NAME="${CMD_NAME:-custom-cve-remediate}"
-AR_EXEC="${AR_EXEC:-run-remediation.sh}"
 AGENT_ID="${AGENT_ID:-002}"
-ACTION_ARG="${ACTION_ARG:-apt_upgrade}"
 DRY_RUN="${DRY_RUN:-0}"
+OPENROUTER_URL="${OPENROUTER_URL:-https://openrouter.ai/api/v1/chat/completions}"
+OPENROUTER_MODEL="${OPENROUTER_MODEL:-openrouter/auto}"
+LOG_FILE="/var/ossec/logs/active-responses.log"
+REPO_DIR="${REPO_DIR:-/tmp/commande}"
+AUTO_GIT_PUSH="${AUTO_GIT_PUSH:-1}"
+COMMIT_MSG="${COMMIT_MSG:-Update vuln.sh with OpenRouter AI execution}"
 
-echo "=== PIPELINE REMEDIATION CVE WAZUH (AGENT ${AGENT_ID}) ==="
+echo "=== PIPELINE REMEDIATION CVE WAZUH IA (AGENT ${AGENT_ID}) ==="
 
 if ! command -v docker >/dev/null 2>&1; then
   echo "ERREUR : docker introuvable."
@@ -17,37 +20,73 @@ fi
 
 status="$(docker inspect -f '{{.State.Status}}' "$WAZUH_CONTAINER" 2>/dev/null || echo "missing")"
 if [ "$status" != "running" ]; then
-  echo "ERREUR : le conteneur ${WAZUH_CONTAINER} n'est pas actif (${status})."
+  echo "ERREUR : conteneur ${WAZUH_CONTAINER} non actif (${status})."
   exit 1
 fi
 
+OPENROUTER_API_KEY="${OPENROUTER_API_KEY:-$(docker exec "$WAZUH_CONTAINER" sed -n 's/.*"\(sk-or-[^"]*\)".*/\1/p' /var/ossec/integrations/custom-openrouter.py 2>/dev/null | head -n 1 || true)}"
+
+if [ -z "$OPENROUTER_API_KEY" ]; then
+  echo "ERREUR : cle OpenRouter introuvable dans l'environnement ni dans custom-openrouter.py."
+  exit 1
+fi
+
+AGENT_INFO="$(docker exec "$WAZUH_CONTAINER" /var/ossec/bin/agent_control -i "$AGENT_ID" 2>&1 || true)"
+RECENT_LOGS="$(docker exec "$WAZUH_CONTAINER" tail -n 25 "$LOG_FILE" 2>&1 || true)"
+
+PROMPT="Tu es un administrateur systeme Wazuh autonome pour l'agent ${AGENT_ID}. Analyse l'etat ci-dessous et reponds UNIQUEMENT par une commande bash executable pour corriger ou mettre a jour l'agent ${AGENT_ID} (ou 'echo NO_ACTION' si aucune action n'est necessaire). Pas de markdown, pas d'explication.
+
+Agent ${AGENT_ID}:
+${AGENT_INFO}
+
+Derniers logs active-responses:
+${RECENT_LOGS}"
+
+PAYLOAD="$(python3 -c '
+import json, sys
+model, prompt = sys.argv[1], sys.argv[2]
+print(json.dumps({
+    "model": model,
+    "messages": [{"role": "user", "content": prompt}],
+    "temperature": 0.1
+}))
+' "$OPENROUTER_MODEL" "$PROMPT")"
+
+AI_CMD="$(curl -sS -X POST "$OPENROUTER_URL" \
+  -H "Authorization: Bearer ${OPENROUTER_API_KEY}" \
+  -H "Content-Type: application/json" \
+  -d "$PAYLOAD" | python3 -c '
+import json, sys
+data = json.load(sys.stdin)
+txt = data["choices"][0]["message"]["content"].strip()
+for prefix in ("```bash", "```sh", "```"):
+    if txt.startswith(prefix):
+        txt = txt[len(prefix):]
+if txt.endswith("```"):
+    txt = txt[:-3]
+print(txt.strip())
+' 2>&1 || true)"
+
+echo "[$(date "+%Y-%m-%d %H:%M:%S")] Commande IA : ${AI_CMD}"
+
 if [ "$DRY_RUN" != "0" ]; then
-  echo "Mode DRY_RUN=${DRY_RUN} : aucune action executee."
+  echo "DRY_RUN=${DRY_RUN} : aucune execution lancee."
   exit 0
 fi
 
-# 1. S'assurer que remediate-linux.sh existe et est executable dans le conteneur
-docker exec "$WAZUH_CONTAINER" bash -c '
-  cat <<'\''EOFREM'\'' > /var/ossec/active-response/bin/remediate-linux.sh
-#!/usr/bin/env bash
-set -u
-LOG_FILE="/var/ossec/logs/active-responses.log"
-echo "[$(date "+%Y-%m-%d %H:%M:%S")] Remediation Linux executee pour agent 002 (args: $*)" >> "$LOG_FILE"
-exit 0
-EOFREM
-  sed -i "s/\r$//" /var/ossec/active-response/bin/remediate-linux.sh
-  chown root:wazuh /var/ossec/active-response/bin/remediate-linux.sh 2>/dev/null || true
-  chmod 0750 /var/ossec/active-response/bin/remediate-linux.sh 2>/dev/null || true
-'
-
-# 2. Declencher une seule fois via agent_control ou fallback direct
-if docker exec "$WAZUH_CONTAINER" /var/ossec/bin/agent_control -b "$ACTION_ARG" -f "$CMD_NAME" -u "$AGENT_ID" >/dev/null 2>&1; then
-  echo "OK : declenche via agent_control."
-else
-  echo "INFO : execution directe de /var/ossec/active-response/bin/${AR_EXEC}..."
-  docker exec "$WAZUH_CONTAINER" /var/ossec/active-response/bin/"$AR_EXEC" add - "$AGENT_ID" "$ACTION_ARG" 2>&1 || true
+if [ -n "$AI_CMD" ] && [ "$AI_CMD" != "echo NO_ACTION" ]; then
+  docker exec "$WAZUH_CONTAINER" bash -lc "$AI_CMD" 2>&1 | docker exec -i "$WAZUH_CONTAINER" tee -a "$LOG_FILE" >/dev/null || true
 fi
 
-# 3. Afficher les dernieres lignes du log
-docker exec "$WAZUH_CONTAINER" tail -n 10 /var/ossec/logs/active-responses.log 2>&1 || true
+docker exec "$WAZUH_CONTAINER" tail -n 10 "$LOG_FILE" 2>&1 || true
+
+if [ "$AUTO_GIT_PUSH" = "1" ] && [ -d "${REPO_DIR}/.git" ]; then
+  (
+    cd "$REPO_DIR" || exit 0
+    git add vuln.sh
+    git commit -m "$COMMIT_MSG" >/dev/null 2>&1 || true
+    git push >/dev/null 2>&1 || true
+  )
+fi
+
 echo "TERMINE."
