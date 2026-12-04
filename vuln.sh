@@ -40,7 +40,12 @@ OPENROUTER_MODEL="${OPENROUTER_MODEL:-openrouter/auto}"
 DRY_RUN="${DRY_RUN:-0}"
 
 WAZUH_CONTAINER="${WAZUH_CONTAINER:-single-node-wazuh.manager-1}"
+KEY_SOURCE_FILE="${KEY_SOURCE_FILE:-/var/ossec/integrations/custom-openrouter.py}"
 ACTIVE_RESPONSE_CMD="${ACTIVE_RESPONSE_CMD:-custom-cve-remediate}"
+
+if [ -z "$OPENROUTER_API_KEY" ] && command -v docker >/dev/null 2>&1; then
+  OPENROUTER_API_KEY="$(docker exec "$WAZUH_CONTAINER" grep -oE 'sk-or-[A-Za-z0-9_-]+' "$KEY_SOURCE_FILE" 2>/dev/null | head -n 1 || true)"
+fi
 
 LOG_FILE="${LOG_FILE:-/tmp/wazuh-openrouter-cve.log}"
 if ! touch "$LOG_FILE" 2>/dev/null; then
@@ -56,6 +61,7 @@ log() {
 }
 
 log "=== Debut analyse CVE Wazuh Indexer (9200) via OpenRouter ==="
+log "CONFIG: KEY_SET=$([ -n "$OPENROUTER_API_KEY" ] && echo yes || echo no) | DRY_RUN=${DRY_RUN} \vert{} CONTAINER=${WAZUH_CONTAINER}"
 
 agg_json='{"size":0,"aggs":{"sev":{"terms":{"field":"vulnerability.severity","size":10}}}}'
 agg_resp="$(curl -k -sS -u "${INDEXER_USER}:${INDEXER_PASS}" \
@@ -112,9 +118,9 @@ if [ "$DRY_RUN" = "1" ]; then
 fi
 
 if [ -z "$OPENROUTER_API_KEY" ]; then
-  log "INFO : OPENROUTER_API_KEY vide -> arret avant appel OpenRouter."
+  log "ERREUR : OPENROUTER_API_KEY introuvable dans ${WAZUH_CONTAINER}:${KEY_SOURCE_FILE} ni dans l'environnement."
   log "=== Fin traitement ==="
-  exit 0
+  exit 1
 fi
 
 prompt_content="$(jq -n --argjson cves "$cves_compact" '
