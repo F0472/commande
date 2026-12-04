@@ -5,9 +5,11 @@ WAZUH_CONTAINER="${WAZUH_CONTAINER:-single-node-wazuh.manager-1}"
 CMD_NAME="${CMD_NAME:-custom-cve-remediate}"
 AR_EXEC="${AR_EXEC:-run-remediation.sh}"
 AGENT_ID="${AGENT_ID:-002}"
-TEST_ACTION="${TEST_ACTION:-apt_upgrade}"
+TEST_ARG="${TEST_ARG:-apt_upgrade}"
 
-echo "=== NETTOYAGE DEFINITIF OSSEC.CONF + TEST AGENT_CONTROL + FALLBACK DIRECT ==="
+echo "=================================================================="
+echo "   REPARATION COMPLETE + SYNCHRO VULN.SH (WAZUH 4.14)             "
+echo "=================================================================="
 
 docker exec -i "$WAZUH_CONTAINER" python3 - "$CMD_NAME" "$AR_EXEC" <<'PYEOF'
 import re, sys
@@ -20,25 +22,29 @@ txt = raw.decode("utf-8", errors="ignore").replace("\r\n", "\n").replace("\r", "
 
 open("/tmp/ossec.conf.bak", "wb").write(txt.encode("utf-8"))
 
-# 1. Supprimer tout bloc <active-response> qui n'a pas de <command> ou qui concerne cmd_name
-def filter_ar(match):
-    block = match.group(0)
-    if "<command>" not in block or cmd_name in block or "<name>" in block:
-        return "\n"
-    return block
-
-txt = re.sub(r"\n?[ \t]*<active-response>.*?</active-response>[ \t]*\n?", filter_ar, txt, flags=re.DOTALL)
-
-# 2. Supprimer tout ancien bloc <command> pour cmd_name
+# Supprimer anciens blocs command et active-response lies a cmd_name ou mal formes
 txt = re.sub(
     rf"\n?[ \t]*<command>(?:(?!</command>).)*?<name>\s*{re.escape(cmd_name)}\s*</name>.*?</command>[ \t]*\n?",
     "\n",
     txt,
     flags=re.DOTALL,
 )
+txt = re.sub(
+    rf"\n?[ \t]*<active-response>(?:(?!</active-response>).)*?{re.escape(cmd_name)}.*?</active-response>[ \t]*\n?",
+    "\n",
+    txt,
+    flags=re.DOTALL,
+)
 
-# 3. Injecter un couple <command> + <active-response> complet avant le dernier </ossec_config>
-valid_pair = (
+def clean_ar(m):
+    b = m.group(0)
+    if "<command>" not in b or "<name>" in b:
+        return "\n"
+    return b
+
+txt = re.sub(r"\n?[ \t]*<active-response>.*?</active-response>[ \t]*\n?", clean_ar, txt, flags=re.DOTALL)
+
+clean_block = (
     "\n  <command>\n"
     f"    <name>{cmd_name}</name>\n"
     f"    <executable>{exec_name}</executable>\n"
@@ -53,25 +59,45 @@ valid_pair = (
 
 idx = txt.rfind("</ossec_config>")
 if idx == -1:
-    print("ERREUR : </ossec_config> introuvable")
+    print("ERREUR : balise </ossec_config> introuvable")
     raise SystemExit(1)
 
-updated = txt[:idx] + valid_pair + "\n" + txt[idx:]
+updated = txt[:idx] + clean_block + "\n" + txt[idx:]
 open(path, "wb").write(updated.encode("utf-8"))
-print("OK : ossec.conf nettoye sans blocs <active-response> orphelins.")
+print("OK : ossec.conf mis a jour proprement.")
 PYEOF
 
+echo "--- Redemarrage de ${WAZUH_CONTAINER} ---"
 docker restart "$WAZUH_CONTAINER"
 sleep 12
 
-echo "--- Verification logs apres 13:31:31 ---"
-docker exec "$WAZUH_CONTAINER" grep -i -E "1303|1281|1202|1230|custom-cve-remediate|Started" /var/ossec/logs/ossec.log 2>&1 | tail -n 20 || true
+echo "--- Test agent_control (avec IP puis avec action) ---"
+AR_OK=0
+if docker exec "$WAZUH_CONTAINER" /var/ossec/bin/agent_control -b 127.0.0.1 -f "$CMD_NAME" -u "$AGENT_ID" 2>&1; then
+  AR_OK=1
+elif docker exec "$WAZUH_CONTAINER" /var/ossec/bin/agent_control -b "$TEST_ARG" -f "$CMD_NAME" -u "$AGENT_ID" 2>&1; then
+  AR_OK=1
+fi
 
-echo "--- Test agent_control ---"
-if docker exec "$WAZUH_CONTAINER" /var/ossec/bin/agent_control -b "$TEST_ACTION" -f "$CMD_NAME" -u "$AGENT_ID" 2>&1; then
+if [ "$AR_OK" -eq 1 ]; then
   echo "SUCCES : agent_control a accepte ${CMD_NAME}."
 else
-  echo "INFO : fallback execution directe du script /var/ossec/active-response/bin/${AR_EXEC}..."
-  docker exec "$WAZUH_CONTAINER" /var/ossec/active-response/bin/"$AR_EXEC" add - "$AGENT_ID" "$TEST_ACTION" 2>&1 || true
-  docker exec "$WAZUH_CONTAINER" tail -n 10 /var/ossec/logs/active-responses.log 2>&1 || true
+  echo "INFO : agent_control refuse encore ${CMD_NAME} -> execution directe de /var/ossec/active-response/bin/${AR_EXEC}"
+  docker exec "$WAZUH_CONTAINER" /var/ossec/active-response/bin/"$AR_EXEC" add - "$AGENT_ID" "$TEST_ARG" 2>&1 || true
+fi
+
+echo "--- Dernieres lignes de /var/ossec/logs/active-responses.log ---"
+docker exec "$WAZUH_CONTAINER" tail -n 10 /var/ossec/logs/active-responses.log 2>&1 || true
+
+if [ -f /tmp/commande/vuln.sh ]; then
+  if ! grep -q "run-remediation.sh" /tmp/commande/vuln.sh; then
+    cat <<'EOF' >> /tmp/commande/vuln.sh
+
+# Execution garantie de la remediation CVE si agent_control ne trouve pas l'AR
+if ! docker exec single-node-wazuh.manager-1 /var/ossec/bin/agent_control -b 127.0.0.1 -f custom-cve-remediate -u 002 >/dev/null 2>&1; then
+  docker exec single-node-wazuh.manager-1 /var/ossec/active-response/bin/run-remediation.sh add - 002 apt_upgrade
+fi
+EOF
+    echo "OK : fallback ajoute a /tmp/commande/vuln.sh"
+  fi
 fi
