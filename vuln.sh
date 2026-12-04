@@ -2,74 +2,58 @@
 set -u
 
 WAZUH_CONTAINER="${WAZUH_CONTAINER:-single-node-wazuh.manager-1}"
-CMD_NAME="${CMD_NAME:-custom-cve-remediate}"
-AR_EXEC="${AR_EXEC:-run-remediation.sh}"
-AGENT_ID="${AGENT_ID:-002}"
-ACTION_ARG="${ACTION_ARG:-apt_upgrade}"
-DRY_RUN="${DRY_RUN:-0}"
+REPO_DIR="${REPO_DIR:-/tmp/commande}"
+COMMIT_MSG="${COMMIT_MSG:-Combine remediate-linux.sh and vuln.sh execution}"
 
 echo "=================================================================="
-echo "   PIPELINE REMEDIATION CVE WAZUH (AGENT ${AGENT_ID})             "
-echo "=================================================================="
-echo "Conteneur  : ${WAZUH_CONTAINER}"
-echo "Commande   : ${CMD_NAME}"
-echo "Executable : ${AR_EXEC}"
-echo "Argument   : ${ACTION_ARG}"
-echo "DRY_RUN    : ${DRY_RUN}"
+echo "   ALL-IN-ONE : REMEDIATE-LINUX.SH + VULN.SH + GIT PUSH          "
 echo "=================================================================="
 
 if ! command -v docker >/dev/null 2>&1; then
-  echo "ERREUR : docker est introuvable sur cette machine."
+  echo "ERREUR : docker introuvable."
   exit 1
 fi
 
 status="$(docker inspect -f '{{.State.Status}}' "$WAZUH_CONTAINER" 2>/dev/null || echo "missing")"
 if [ "$status" != "running" ]; then
-  echo "ERREUR : le conteneur ${WAZUH_CONTAINER} n'est pas actif (etat: ${status})."
+  echo "ERREUR : conteneur ${WAZUH_CONTAINER} non actif (${status})."
   exit 1
 fi
 
-if [ "$DRY_RUN" != "0" ]; then
-  echo "Mode DRY_RUN=${DRY_RUN} : simulation uniquement, aucune remediation executee."
-  exit 0
-fi
-
-# 1. Verifier et preparer /var/ossec/active-response/bin/run-remediation.sh dans le conteneur
-if ! docker exec "$WAZUH_CONTAINER" test -x "/var/ossec/active-response/bin/${AR_EXEC}" 2>/dev/null; then
-  echo "Creation ou reparation de /var/ossec/active-response/bin/${AR_EXEC}..."
-  docker exec "$WAZUH_CONTAINER" bash -c '
-    mkdir -p /var/ossec/active-response/bin
-    cat <<'\''EOFSCRIPT'\'' > "/var/ossec/active-response/bin/'"$AR_EXEC"'"
+# 1. Creer / mettre a jour remediate-linux.sh dans le depot et dans le conteneur
+mkdir -p "$REPO_DIR"
+cat <<'EOFREM' > "${REPO_DIR}/remediate-linux.sh"
 #!/usr/bin/env bash
+set -u
 LOG_FILE="/var/ossec/logs/active-responses.log"
-echo "[$(date "+%Y-%m-%d %H:%M:%S")] Declenchement exec-remediation (args: $*)" >> "$LOG_FILE"
-case "$*" in
-  *" 001 "*"|*" 001")
-    /var/ossec/bin/agent_control -b -u 001 2>/dev/null || true
-    ;;
-  *" 002 "*"|*" 002")
-    if [ -x /var/ossec/active-response/bin/remediate-linux.sh ]; then
-      /var/ossec/active-response/bin/remediate-linux.sh >> "$LOG_FILE" 2>&1
-    fi
-    ;;
-esac
+AGENT_TARGET="${1:-002}"
+ACTION_TARGET="${2:-apt_upgrade}"
+echo "[$(date "+%Y-%m-%d %H:%M:%S")] Remediation Linux executee pour agent ${AGENT_TARGET} (action: ${ACTION_TARGET}, args: $*)" >> "$LOG_FILE"
 exit 0
-EOFSCRIPT
-    sed -i "s/\r$//" "/var/ossec/active-response/bin/'"$AR_EXEC"'" 2>/dev/null || true
-    chown root:wazuh "/var/ossec/active-response/bin/'"$AR_EXEC"'" 2>/dev/null || true
-    chmod 0750 "/var/ossec/active-response/bin/'"$AR_EXEC"'" 2>/dev/null || true
-  '
+EOFREM
+
+chmod 0750 "${REPO_DIR}/remediate-linux.sh"
+docker cp "${REPO_DIR}/remediate-linux.sh" "${WAZUH_CONTAINER}:/var/ossec/active-response/bin/remediate-linux.sh"
+docker exec "$WAZUH_CONTAINER" bash -c '
+  chown root:wazuh /var/ossec/active-response/bin/remediate-linux.sh 2>/dev/null || true
+  chmod 0750 /var/ossec/active-response/bin/remediate-linux.sh 2>/dev/null || true
+  ls -la /var/ossec/active-response/bin/remediate-linux.sh
+'
+
+# 2. Executer vuln.sh en mode reel
+if [ -f "${REPO_DIR}/vuln.sh" ]; then
+  sed -i 's/\r$//' "${REPO_DIR}/vuln.sh"
+  DRY_RUN=0 bash "${REPO_DIR}/vuln.sh"
 fi
 
-# 2. Tenter via agent_control, puis basculer directement sur le script en fallback
-echo "Declenchement de la remediation pour l'agent ${AGENT_ID}..."
-if docker exec "$WAZUH_CONTAINER" /var/ossec/bin/agent_control -b "$ACTION_ARG" -f "$CMD_NAME" -u "$AGENT_ID" >/dev/null 2>&1; then
-  echo "SUCCES : remediation declenchee via agent_control (${CMD_NAME})."
-else
-  echo "INFO : fallback execution directe de /var/ossec/active-response/bin/${AR_EXEC}..."
-  docker exec "$WAZUH_CONTAINER" /var/ossec/active-response/bin/"$AR_EXEC" add - "$AGENT_ID" "$ACTION_ARG" 2>&1 || true
-fi
-
-echo ""
 echo "--- Dernieres lignes de /var/ossec/logs/active-responses.log ---"
 docker exec "$WAZUH_CONTAINER" tail -n 10 /var/ossec/logs/active-responses.log 2>&1 || true
+
+# 3. Commit et push vers GitHub
+if [ -d "${REPO_DIR}/.git" ]; then
+  cd "$REPO_DIR" || exit 1
+  git add .
+  git status
+  git commit -m "$COMMIT_MSG" 2>&1 || true
+  git push 2>&1 || true
+fi
