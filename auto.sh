@@ -4,9 +4,9 @@ set -u
 INDEXER_URL="${INDEXER_URL:-https://localhost:9200}"
 INDEXER_USER="${INDEXER_USER:-admin}"
 INDEXER_PASS="${INDEXER_PASS:-SecretPassword}"
-MANAGER_CONTAINER="${MANAGER_CONTAINER:-single-node-wazuh.manager-1}"
+CONTAINER="${CONTAINER:-single-node-wazuh.manager-1}"
 LOG_FILE="${LOG_FILE:-/var/log/wazuh-openrouter-cve.log}"
-MODEL="${OPENROUTER_MODEL:-openai/gpt-4o-mini}"
+MODEL="${MODEL:-openai/gpt-4o-mini}"
 SEVERITY_FILTER="${SEVERITY_FILTER:-Critical}"
 
 log_line() {
@@ -15,8 +15,8 @@ log_line() {
 
 if [ -z "${OPENROUTER_API_KEY:-}" ]; then
   for p in /var/ossec/integrations/custom-openrouter.py /var/ossec/integartions/custom-openrouter.py; do
-    if sudo docker exec "$MANAGER_CONTAINER" test -f "$p" 2>/dev/null; then
-      KEY=$(sudo docker exec "$MANAGER_CONTAINER" sed -n 's/.*"\(sk-or-[^"]*\)".*/\1/p' "$p" 2>/dev/null | head -n 1)
+    if sudo docker exec "$CONTAINER" test -f "$p" 2>/dev/null; then
+      KEY=$(sudo docker exec "$CONTAINER" sed -n 's/.*"\(sk-or-[^"]*\)".*/\1/p' "$p" 2>/dev/null | head -n 1)
       if [ -n "$KEY" ]; then
         export OPENROUTER_API_KEY="$KEY"
         break
@@ -31,8 +31,6 @@ if [ -z "${OPENROUTER_API_KEY:-}" ]; then
 fi
 
 log_line "=== Debut analyse CVE Wazuh Indexer (9200) via OpenRouter ==="
-
-AGENTS_LIST=$(sudo docker exec "$MANAGER_CONTAINER" /var/ossec/bin/agent_control -l 2>/dev/null || true)
 
 QUERY_JSON=$(cat <<EOF
 {
@@ -51,75 +49,75 @@ VULN_RAW=$(curl -k -s -u "$INDEXER_USER:$INDEXER_PASS" \
   -H 'Content-Type: application/json' \
   -d "$QUERY_JSON" 2>/dev/null || true)
 
-if [ -z "$VULN_RAW" ]; then
-  log_line "ERREUR : Impossible de joindre $INDEXER_URL/wazuh-states-vulnerabilities-*/_search."
-  exit 1
-fi
-
-VULN_SUMMARY=$(python3 -c '
+CVE_DATA=$(python3 -c '
 import json, sys
 try:
     data = json.load(sys.stdin)
     if data.get("error"):
-        print("INDEXER_ERROR:", json.dumps(data["error"]))
         sys.exit(0)
     hits = data.get("hits", {}).get("hits", [])
-    lines = []
+    out = []
     for h in hits[:100]:
         src = h.get("_source", {})
         agent = src.get("agent", {})
         vuln = src.get("vulnerability", {})
         pkg = src.get("package", {})
-        lines.append(
+        out.append(
             f"agent_id={agent.get(\"id\", \"?\")} agent_name={agent.get(\"name\", \"?\")} "
             f"cve={vuln.get(\"id\", \"?\")} sev={vuln.get(\"severity\", \"?\")} "
             f"pkg={pkg.get(\"name\", \"?\")} ver={pkg.get(\"version\", \"?\")}"
         )
-    print("\n".join(lines))
-except Exception as e:
-    print("PARSE_ERROR:", str(e))
-' <<< "$VULN_RAW" 2>&1)
+    print("\n".join(out))
+except Exception:
+    pass
+' <<< "$VULN_RAW" 2>/dev/null || true)
 
-if [ -z "$VULN_SUMMARY" ] || printf '%s' "$VULN_SUMMARY" | grep -qE "^(INDEXER_ERROR|PARSE_ERROR):"; then
-  log_line "Aucune CVE $SEVERITY_FILTER exploitable retournee (${VULN_SUMMARY:-vide})."
+if [ -z "$CVE_DATA" ]; then
+  log_line "Aucune CVE $SEVERITY_FILTER trouvee dans l'indexer Wazuh."
   log_line "=== Fin traitement ==="
   exit 0
 fi
 
-PROMPT_TEXT="Voici les agents Wazuh :\n${AGENTS_LIST}\n\nVoici les vulnerabilites (${SEVERITY_FILTER}) depuis wazuh-states-vulnerabilities-* :\n${VULN_SUMMARY}\n\nDonne une decision courte et actionnable par agent (ex: apt_upgrade, windows_update, defender_update, none) sur une seule ligne."
+PAYLOAD=$(CVE_DATA="$CVE_DATA" MODEL="$MODEL" python3 - << 'PY'
+import json, os
 
-PAYLOAD=$(python3 -c '
-import json, sys
-model = sys.argv[1]
-prompt = sys.argv[2].replace("\\n", "\n")
+cve_text = os.environ.get("CVE_DATA", "")[-4000:]
+model = os.environ.get("MODEL", "openai/gpt-4o-mini")
+
+prompt = (
+    "Analyse ces vulnerabilites Wazuh pour l'agent 001 (Windows) "
+    "et l'agent 002 (Linux). Reponds UNIQUEMENT avec un JSON valide:\n"
+    '{"agent_001":"none|windows_update|defender_update","agent_002":"none|apt_upgrade","raison":"courte explication"}\n\n'
+    f"Vulnerabilites:\n{cve_text}"
+)
+
 print(json.dumps({
     "model": model,
-    "messages": [
-        {"role": "system", "content": "Tu es un assistant SOC/SecOps concis. Reponds en une ligne claire par agent."},
-        {"role": "user", "content": prompt}
-    ],
-    "temperature": 0.1
+    "temperature": 0,
+    "messages": [{"role": "user", "content": prompt}]
 }))
-' "$MODEL" "$PROMPT_TEXT")
+PY
+)
 
-RESPONSE=$(curl -s -X POST "https://openrouter.ai/api/v1/chat/completions" \
+RESP=$(curl -sS https://openrouter.ai/api/v1/chat/completions \
   -H "Authorization: Bearer $OPENROUTER_API_KEY" \
   -H "Content-Type: application/json" \
   -d "$PAYLOAD" 2>/dev/null || true)
 
-DECISION=$(python3 -c '
-import json, sys
-try:
-    data = json.load(sys.stdin)
-    if "error" in data:
-        print("API_ERROR: " + str(data["error"].get("message", data["error"])))
-    else:
-        msg = data["choices"][0]["message"]["content"].strip().replace("\n", " | ")
-        print(msg)
-except Exception as e:
-    print("RESPONSE_PARSE_ERROR: " + str(e))
-' <<< "$RESPONSE")
+ACTION_002=$(echo "$RESP" | python3 -c 'import sys,json,re; d=json.load(sys.stdin); txt=d["choices"][0]["message"]["content"]; m=re.search(r"\{.*\}", txt, re.S); obj=json.loads(m.group(0)) if m else {}; print(obj.get("agent_002","none"))' 2>/dev/null || echo "none")
+ACTION_001=$(echo "$RESP" | python3 -c 'import sys,json,re; d=json.load(sys.stdin); txt=d["choices"][0]["message"]["content"]; m=re.search(r"\{.*\}", txt, re.S); obj=json.loads(m.group(0)) if m else {}; print(obj.get("agent_001","none"))' 2>/dev/null || echo "none")
 
-log_line "Decision -> $DECISION"
+log_line "Decision -> 002 (Linux): $ACTION_002 | 001 (Windows): $ACTION_001"
+
+if [ "$ACTION_002" = "apt_upgrade" ]; then
+  sudo docker exec "$CONTAINER" /var/ossec/bin/agent_control -b -u 002 >/dev/null || true
+  log_line "Action declenchee sur agent 002 ($ACTION_002)."
+fi
+
+if [ "$ACTION_001" = "windows_update" ] || [ "$ACTION_001" = "defender_update" ]; then
+  sudo docker exec "$CONTAINER" /var/ossec/bin/agent_control -b -u 001 >/dev/null || true
+  log_line "Action declenchee sur agent 001 ($ACTION_001)."
+fi
+
 log_line "=== Fin traitement ==="
 cat "$LOG_FILE"
