@@ -7,52 +7,54 @@ AR_EXECUTABLE="${AR_EXECUTABLE:-run-remediation.sh}"
 AGENT_ID="${AGENT_ID:-002}"
 TEST_ACTION="${TEST_ACTION:-apt_upgrade}"
 
-echo "=== CORRECTION OSSEC.CONF ACTIVE RESPONSE ==="
-echo "Conteneur : ${WAZUH_CONTAINER} | Commande : ${ACTIVE_RESPONSE_CMD} | Script : ${AR_EXECUTABLE} | Agent : ${AGENT_ID}"
+echo "=== REPARATION XML OSSEC.CONF & TEST AGENT_CONTROL ==="
 
 if ! command -v docker >/dev/null 2>&1 || ! docker ps --format '{{.Names}}' | grep -q "^${WAZUH_CONTAINER}$"; then
   echo "ERREUR : conteneur ${WAZUH_CONTAINER} non actif."
   exit 1
 fi
 
-docker exec "$WAZUH_CONTAINER" cp -a /var/ossec/etc/ossec.conf /tmp/ossec.conf.bak 2>/dev/null || true
+if docker exec "$WAZUH_CONTAINER" test -f /tmp/ossec.conf.bak 2>/dev/null; then
+  docker exec "$WAZUH_CONTAINER" cp -a /tmp/ossec.conf.bak /var/ossec/etc/ossec.conf
+  echo "Sauvegarde /tmp/ossec.conf.bak restauree."
+fi
+
+echo "--- Balises ossec_config dans ossec.conf ---"
+docker exec "$WAZUH_CONTAINER" grep -n -E "<ossec_config|</ossec_config" /var/ossec/etc/ossec.conf 2>&1 || true
 
 docker exec -i "$WAZUH_CONTAINER" python3 - "$ACTIVE_RESPONSE_CMD" "$AR_EXECUTABLE" <<'PYEOF'
-import re, sys
+import sys
 
 cmd_name, exec_name = sys.argv[1], sys.argv[2]
 path = "/var/ossec/etc/ossec.conf"
-txt = open(path, encoding="utf-8", errors="ignore").read()
 
-txt = re.sub(rf"<command>\s*<name>{re.escape(cmd_name)}</name>.*?</command>", "", txt, flags=re.DOTALL)
-txt = re.sub(rf"<active-response>.*?<command>{re.escape(cmd_name)}</command>.*?</active-response>", "", txt, flags=re.DOTALL)
+raw = open(path, "rb").read().lstrip(b"\xef\xbb\xbf")
+txt = raw.decode("utf-8", errors="ignore").replace("\r\n", "\n").replace("\r", "\n")
 
-pair_block = (
-    f"\n  <command>\n"
+block = (
+    "\n  <command>\n"
     f"    <name>{cmd_name}</name>\n"
     f"    <executable>{exec_name}</executable>\n"
-    f"    <timeout_allowed>yes</timeout_allowed>\n"
-    f"  </command>\n\n"
-    f"  <active-response>\n"
+    "    <timeout_allowed>yes</timeout_allowed>\n"
+    "  </command>\n\n"
+    "  <active-response>\n"
     f"    <name>{cmd_name}</name>\n"
     f"    <command>{cmd_name}</command>\n"
-    f"    <location>local</location>\n"
-    f"  </active-response>\n"
+    "    <location>local</location>\n"
+    "  </active-response>\n"
 )
 
-if re.search(r"</ossec_config\s*>", txt):
-    txt = re.sub(r"</ossec_config\s*>", pair_block + "</ossec_config>", txt, count=1)
+idx = txt.rfind("</ossec_config>")
+if idx != -1:
+    txt = txt[:idx] + block + "\n" + txt[idx:]
+    open(path, "wb").write(txt.encode("utf-8"))
+    print("OK: bloc ajoute avant le dernier </ossec_config>")
 else:
-    txt = txt + "\n<ossec_config>" + pair_block + "</ossec_config>\n"
-
-open(path, "w", encoding="utf-8").write(txt)
-print("OK: ossec.conf mis a jour")
+    print("ERREUR: </ossec_config> introuvable")
+    raise SystemExit(1)
 PYEOF
 
 docker restart "$WAZUH_CONTAINER" && sleep 6
-
-echo "--- Verification grep dans ossec.conf ---"
-docker exec "$WAZUH_CONTAINER" grep -n -C 4 "$ACTIVE_RESPONSE_CMD" /var/ossec/etc/ossec.conf 2>&1 || true
 
 echo "--- Test agent_control ---"
 docker exec "$WAZUH_CONTAINER" /var/ossec/bin/agent_control -b "$TEST_ACTION" -f "$ACTIVE_RESPONSE_CMD" -u "$AGENT_ID" 2>&1 || true
