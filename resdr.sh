@@ -1,3 +1,4 @@
+cat <<'EOF' > /tmp/commande/resdr.sh
 #!/usr/bin/env bash
 set -u
 
@@ -11,7 +12,7 @@ REASONING_EFFORT="${REASONING_EFFORT:-none}"
 LOG_FILE="/var/ossec/logs/active-responses.log"
 REPO_DIR="${REPO_DIR:-/tmp/commande}"
 AUTO_GIT_PUSH="${AUTO_GIT_PUSH:-0}"
-COMMIT_MSG="${COMMIT_MSG:-Fix reasoning tokens and empty content in resdr.sh}"
+COMMIT_MSG="${COMMIT_MSG:-Auto-update resdr.sh from pipeline}"
 LOCK_FILE="${LOCK_FILE:-/tmp/resdr.lock}"
 RUN_TESTS=0
 
@@ -25,6 +26,20 @@ done
 
 log_msg() {
   echo "[$(date "+%Y-%m-%d %H:%M:%S")] $*"
+}
+
+push_git_if_enabled() {
+  if [ "$AUTO_GIT_PUSH" = "1" ] && [ -d "${REPO_DIR}/.git" ]; then
+    (
+      cd "$REPO_DIR" || exit 0
+      sed -i 's/\r$//' resdr.sh 2>/dev/null || true
+      if [ -n "$(git status --porcelain resdr.sh 2>/dev/null || true)" ]; then
+        git add resdr.sh
+        git commit -m "$COMMIT_MSG" >/dev/null 2>&1 || true
+        git push >/dev/null 2>&1 && log_msg "Git : resdr.sh pousse sur le depot distant." || log_msg "Git : echec du push (verifier identifiants/remote)."
+      fi
+    )
+  fi
 }
 
 extract_ai_cmd() {
@@ -56,12 +71,13 @@ source_txt = ""
 if isinstance(content, str) and content.strip():
     source_txt = content.strip()
 elif isinstance(reasoning, str) and reasoning.strip():
-    # Repli si le modele a mis sa reponse dans reasoning sans remplir content
     if "echo NO_ACTION" in reasoning or "NO_ACTION" in reasoning:
+        source_txt = "echo NO_ACTION"
+    elif any(k in reasoning.lower() for k in ("no issue", "no action", "no explicit issue")):
         source_txt = "echo NO_ACTION"
     else:
         for ln in reversed([l.strip() for l in reasoning.splitlines() if l.strip()]):
-            if not ln.lower().startswith(("we need", "let'\''s", "need ", "the prompt", "agent ")):
+            if not ln.lower().startswith(("we need", "let'\''s", "need ", "the prompt", "agent ", "now ", "so ")):
                 source_txt = ln
                 break
 
@@ -123,7 +139,7 @@ run_self_tests() {
   is_safe_command "$out" && { echo "ECHEC test 3 safe: $out"; return 1; }
   echo "[OK] Test 3 : blocage strict d un Traceback"
 
-  out="$(extract_ai_cmd '{"choices":[{"message":{"content":null,"reasoning":"... so echo NO_ACTION."}}]}')"
+  out="$(extract_ai_cmd '{"choices":[{"message":{"content":null,"reasoning":"No issue found on agent 002."}}]}')"
   [ "$out" = "echo NO_ACTION" ] || { echo "ECHEC test 4: $out"; return 1; }
   is_safe_command "$out" && { echo "ECHEC test 4 safe: $out"; return 1; }
   echo "[OK] Test 4 : repli propre sur NO_ACTION dans reasoning"
@@ -153,6 +169,8 @@ if command -v flock >/dev/null 2>&1 && [ -z "${RESDR_LOCKED:-}" ]; then
 fi
 
 echo "=== PIPELINE REMEDIATION CVE WAZUH IA - resdr.sh (AGENT ${AGENT_ID}) ==="
+
+push_git_if_enabled
 
 if ! command -v docker >/dev/null 2>&1; then
   log_msg "ERREUR : docker introuvable."
@@ -228,13 +246,6 @@ fi
 
 docker exec "$WAZUH_CONTAINER" tail -n 10 "$LOG_FILE" 2>/dev/null || true
 
-if [ "$AUTO_GIT_PUSH" = "1" ] && [ -d "${REPO_DIR}/.git" ]; then
-  (
-    cd "$REPO_DIR" || exit 0
-    git add resdr.sh
-    git commit -m "$COMMIT_MSG" >/dev/null 2>&1 || true
-    git push >/dev/null 2>&1 || true
-  )
-fi
-
 echo "TERMINE."
+EOF
+sed -i 's/\r$//' /tmp/commande/resdr.sh && chmod 0750 /tmp/commande/resdr.sh && bash /tmp/commande/resdr.sh --test && MAX_TOKENS=2048 DRY_RUN=0 AUTO_GIT_PUSH=1 COMMIT_MSG="Update resdr.sh with auto git push and hardened reasoning" bash /tmp/commande/resdr.sh
