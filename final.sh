@@ -1,329 +1,314 @@
 #!/usr/bin/env bash
-set -u
+set -uo pipefail
 
-WAZUH_CONTAINER="${WAZUH_CONTAINER:-single-node-wazuh.manager-1}"
 AGENT_ID="${AGENT_ID:-002}"
-DRY_RUN="${DRY_RUN:-0}"
-OPENROUTER_URL="${OPENROUTER_URL:-https://openrouter.ai/api/v1/chat/completions}"
-OPENROUTER_MODEL="${OPENROUTER_MODEL:-openrouter/auto}"
 MAX_TOKENS="${MAX_TOKENS:-2048}"
-REASONING_EFFORT="${REASONING_EFFORT:-none}"
-WAZUH_API_URL="${WAZUH_API_URL:-}"
-WAZUH_API_USER="${WAZUH_API_USER:-wazuh-wui}"
-WAZUH_API_PASS="${WAZUH_API_PASS:-}"
-LOG_FILE="/var/ossec/logs/active-responses.log"
-REPO_DIR="${REPO_DIR:-/tmp/commande}"
-AUTO_GIT_PUSH="${AUTO_GIT_PUSH:-0}"
-COMMIT_MSG="${COMMIT_MSG:-Final autonomous Wazuh CVE remediation script}"
-LOCK_FILE="${LOCK_FILE:-/tmp/final.lock}"
-RUN_TESTS=0
+DRY_RUN="${DRY_RUN:-0}"
+WAZUH_API_URL="${WAZUH_API_URL:-https://10.200.192.130:55000}"
+WAZUH_INDEXER_URL="${WAZUH_INDEXER_URL:-https://10.200.192.130:9200}"
+WAZUH_USER="${WAZUH_USER:-admin}"
+WAZUH_PASS="${WAZUH_PASS:-SecretPassword}"
+OPENROUTER_MODEL="${OPENROUTER_MODEL:-openrouter/free}"
+KEY_FILE="${KEY_FILE:-/tmp/openrouter.key}"
+LOG_FILE="${LOG_FILE:-/tmp/vuln-5min.log}"
+RECAP_FILE="${RECAP_FILE:-/tmp/recap-002.md}"
+LOCK_FILE="${LOCK_FILE:-/tmp/final-002.lock}"
+RAW_URL="https://raw.githubusercontent.com/F0472/commande/main/final.sh"
 
-for arg in "$@"; do
-  case "$arg" in
-    --test)
-      RUN_TESTS=1
-      ;;
-  esac
-done
+mkdir -p "$(dirname "$LOG_FILE")" "$(dirname "$RECAP_FILE")" "$(dirname "$KEY_FILE")" "$(dirname "$LOCK_FILE")"
+
+exec 9>"$LOCK_FILE"
+if ! flock -n 9; then
+    echo "[$(date '+%Y-%m-%d %H:%M:%S')] INFO : une instance de final.sh tourne deja, sortie propre." >> "$LOG_FILE"
+    exit 0
+fi
 
 log_msg() {
-  echo "[$(date "+%Y-%m-%d %H:%M:%S")] $*"
+    local line="[$(date '+%Y-%m-%d %H:%M:%S')] $1"
+    echo "$line" \vert{} tee -a "$LOG_FILE"
 }
 
-fetch_wazuh_cves() {
-  python3 -c '
-import json, os, subprocess, sys, urllib.request, urllib.error, ssl
+resolve_openrouter_key() {
+    if [ -n "${OPENROUTER_API_KEY:-}" ]; then
+        printf '%s' "$OPENROUTER_API_KEY" \vert{} tr -d '\r\n ' > "$KEY_FILE"
+        chmod 600 "$KEY_FILE"
+        OPENROUTER_API_KEY="$(cat "$KEY_FILE")"
+        export OPENROUTER_API_KEY
+        return 0
+    fi
+    if [ -f "$KEY_FILE" ]; then
+        OPENROUTER_API_KEY="$(tr -d '\r\n ' < "$KEY_FILE")"
+        export OPENROUTER_API_KEY
+    fi
+}
 
-container = sys.argv[1]
-agent_id = sys.argv[2]
-api_url = os.environ.get("WAZUH_API_URL", "").strip()
-api_user = os.environ.get("WAZUH_API_USER", "").strip()
-api_pass = os.environ.get("WAZUH_API_PASS", "").strip()
+call_openrouter() {
+    local prompt_text="$1"
+    python3 - "$OPENROUTER_API_KEY" "$OPENROUTER_MODEL" "$MAX_TOKENS" "$prompt_text" <<'PY'
+import json, sys, urllib.error, urllib.request
 
-def docker_sh(cmd):
-    p = subprocess.run(
-        ["docker", "exec", container, "bash", "-lc", cmd],
-        capture_output=True, text=True, timeout=15
+api_key, primary_model, max_tokens, prompt = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4]
+models = []
+for m in [
+    primary_model,
+    "openrouter/free",
+    "meta-llama/llama-3.3-70b-instruct:free",
+    "qwen/qwen-2.5-72b-instruct:free",
+    "mistralai/mistral-small-3.1-24b-instruct:free",
+]:
+    if m and m not in models:
+        models.append(m)
+
+last_err = "UNKNOWN_ERROR"
+for model in models:
+    payload = json.dumps({
+        "model": model,
+        "max_tokens": max_tokens,
+        "temperature": 0.1,
+        "messages": [{"role": "user", "content": prompt}]
+    }).encode("utf-8")
+
+    req = urllib.request.Request(
+        "https://openrouter.ai/api/v1/chat/completions",
+        data=payload,
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+            "HTTP-Referer": "https://github.com/F0472/commande",
+            "X-Title": "Wazuh-CVE-Remediation-002"
+        },
+        method="POST"
     )
-    return p.stdout.strip()
+    try:
+        with urllib.request.urlopen(req, timeout=75) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        choices = data.get("choices") or []
+        content = ""
+        if choices:
+            msg = choices[0].get("message") or {}
+            content = (msg.get("content") or "").strip()
+        lines = [l for l in content.splitlines() if not l.strip().startswith("```")]
+        clean = "\n".join(lines).strip()
+        if clean:
+            print(clean)
+            sys.exit(0)
+        last_err = f"EMPTY_CONTENT ({model})"
+    except urllib.error.HTTPError as e:
+        body_err = ""
+        try:
+            body_err = e.read().decode("utf-8", errors="ignore")[:200]
+        except Exception:
+            pass
+        last_err = f"HTTP_{e.code} ({model}): {body_err}"
+    except Exception as e:
+        last_err = f"EXC ({model}): {e}"
 
-if not api_url:
-    ip = docker_sh("hostname -I | awk '\''{print $1}'\''") or "127.0.0.1"
-    api_url = f"https://{ip}:55000"
+sys.stderr.write(last_err + "\n")
+sys.exit(2)
+PY
+}
 
-if not api_user or not api_pass:
-    creds = docker_sh(
-        "python3 -c '\''import glob, re; "
-        "files = glob.glob(\"/usr/share/wazuh-dashboard/data/wazuh/config/wazuh.yml\") + glob.glob(\"/etc/wazuh-dashboard/opensearch_dashboards.yml\"); "
-        "txt = \"\\n\".join(open(f).read() for f in files if __import__(\"os\").path.exists(f)); "
-        "u = re.search(r\"username:\\s*[\x27\"]?([^\\s\x27\"]+)\", txt); "
-        "p = re.search(r\"password:\\s*[\x27\"]?([^\\s\x27\"]+)\", txt); "
-        "print((u.group(1) if u else \"wazuh-wui\") + \"|\" + (p.group(1) if p else \"\"))'\''"
-    )
-    if "|" in creds:
-        u_det, p_det = creds.split("|", 1)
-        if not api_user:
-            api_user = u_det or "wazuh-wui"
-        if not api_pass:
-            api_pass = p_det
+write_ai_recap() {
+    local status_text="$1"
+    local cmd_text="$2"
+    local out_text="$3"
+    local cves_text="$4"
+    local stamp
+    stamp="$(date '+%Y-%m-%d %H:%M:%S')"
+    local recap_body=""
 
+    if [ -n "${OPENROUTER_API_KEY:-}" ]; then
+        local recap_prompt
+        recap_prompt="Redige un recapitulatif clair, precis et concis en francais de l'intervention sur l'agent Linux $AGENT_ID :
+- Date : $stamp
+- Statut : $status_text
+- Commande IA : $cmd_text
+- Resultat / sortie : $out_text
+- CVE examinees :
+${cves_text:-Aucune CVE remontee}
+
+Format attendu : 3 a 6 lignes maximum, sans bloc de code."
+
+        if ! recap_body="$(call_openrouter "$recap_prompt" 2>/dev/null)"; then
+            recap_body="Resume auto : statut=$status_text | commande=$cmd_text | resultat=$out_text"
+        fi
+    else
+        recap_body="Resume local (cle OpenRouter absente dans $KEY_FILE) : statut=$status_text | commande=$cmd_text | resultat=$out_text"
+    fi
+
+    python3 - "$RECAP_FILE" "$AGENT_ID" "$stamp" "$recap_body" <<'PY'
+import sys
+recap_file, agent_id, stamp, body = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+with open(recap_file, "a", encoding="utf-8") as f:
+    f.write(f"## Recap agent {agent_id} - {stamp}\n{body}\n\n---\n")
+PY
+    log_msg "INFO : recapitulatif IA mis a jour dans $RECAP_FILE."
+}
+
+if [[ "${1:-}" == "--self-update" ]]; then
+    if curl -fsSL "$RAW_URL" -o /tmp/final.sh.new 2>/dev/null && grep -q "PIPELINE FINAL REMEDIATION" /tmp/final.sh.new; then
+        mv /tmp/final.sh.new /tmp/final.sh
+        chmod +x /tmp/final.sh
+    else
+        rm -f /tmp/final.sh.new
+        log_msg "WARN : auto-update GitHub impossible."
+    fi
+fi
+
+if [[ "${1:-}" == "--schedule" ]]; then
+    (crontab -l 2>/dev/null | grep -v "/tmp/final.sh"; echo "*/5 * * * * /bin/bash /tmp/final.sh --self-update >/dev/null 2>&1") | crontab -
+    log_msg "INFO : tache cron activee toutes les 5 minutes."
+fi
+
+log_msg "=== PIPELINE FINAL REMEDIATION CVE WAZUH IA - final.sh (AGENT $AGENT_ID) ==="
+
+resolve_openrouter_key
+
+CVE_OUTPUT="$(python3 - "$WAZUH_API_URL" "$WAZUH_INDEXER_URL" "$WAZUH_USER" "$WAZUH_PASS" "$AGENT_ID" <<'PY'
+import base64, json, ssl, sys, urllib.request
+
+api_url, idx_url, user, pwd, agent_id = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]
 ctx = ssl._create_unverified_context()
+auth = base64.b64encode(f"{user}:{pwd}".encode()).decode()
 
-def req_json(url, method="GET", token=None, body=None):
-    headers = {"Content-Type": "application/json"}
-    if token:
-        headers["Authorization"] = f"Bearer {token}"
-    data = json.dumps(body).encode() if body is not None else None
-    r = urllib.request.Request(url, data=data, headers=headers, method=method)
-    with urllib.request.urlopen(r, context=ctx, timeout=10) as resp:
-        return json.loads(resp.read().decode("utf-8", errors="replace"))
-
-cves_out = []
-try:
-    if api_pass:
-        auth = req_json(f"{api_url.rstrip(\"/\")}/security/user/authenticate", method="POST", body={"username": api_user, "password": api_pass})
-        token = (auth.get("data") or {}).get("token")
-        if token:
-            for endpoint in (
-                f"{api_url.rstrip(\"/\")}/vulnerability/{agent_id}?limit=15&sort=-cvss3_score",
-                f"{api_url.rstrip(\"/\")}/experimental/syscollector/{agent_id}/packages?limit=10"
-            ):
-                try:
-                    res = req_json(endpoint, token=token)
-                    items = ((res.get("data") or {}).get("affected_items")) or []
-                    if items and "/vulnerability/" in endpoint:
-                        for it in items[:15]:
-                            cve = it.get("cve") or it.get("id") or "CVE"
-                            pkg = it.get("name") or ""
-                            ver = it.get("version") or ""
-                            sev = it.get("severity") or ""
-                            title = (it.get("title") or "")[:90]
-                            cves_out.append(f"- {cve} | pkg={pkg} {ver} | sev={sev} | {title}")
-                        break
-                except Exception:
-                    pass
-except Exception:
-    pass
-
-if not cves_out:
-    raw_logs = docker_sh(
-        f"grep -iE \"cve-|vulnerability|agent.*{agent_id}|{agent_id}.*cve\" /var/ossec/logs/alerts/alerts.log 2>/dev/null | tail -n 15 || true"
-    )
-    if raw_logs:
-        cves_out.append(raw_logs)
-
-print("\n".join(cves_out) if cves_out else "Aucune CVE active trouvee pour l agent " + agent_id)
-' "$WAZUH_CONTAINER" "$AGENT_ID" 2>/dev/null || echo "CVE_FETCH_UNAVAILABLE"
-}
-
-extract_ai_cmd() {
-  local raw_json="$1"
-  python3 -c '
-import json, re, sys
-
-raw = sys.argv[1] if len(sys.argv) > 1 else ""
-if not raw or not raw.strip():
-    print("EMPTY_RESPONSE")
-    sys.exit(0)
+items = []
+resolved_agent = agent_id
 
 try:
-    data = json.loads(raw)
-except Exception:
-    print("INVALID_JSON")
-    sys.exit(0)
+    req_auth = urllib.request.Request(f"{api_url}/security/user/authenticate", headers={"Authorization": f"Basic {auth}"}, method="POST")
+    with urllib.request.urlopen(req_auth, context=ctx, timeout=15) as r:
+        token = json.loads(r.read().decode())["data"]["token"]
 
-if not isinstance(data, dict) or not data.get("choices"):
-    err = data.get("error", data) if isinstance(data, dict) else raw
-    print("API_ERROR:" + json.dumps(err, ensure_ascii=True))
-    sys.exit(0)
+    req_vuln = urllib.request.Request(f"{api_url}/vulnerability/{resolved_agent}", headers={"Authorization": f"Bearer {token}"}, method="GET")
+    with urllib.request.urlopen(req_vuln, context=ctx, timeout=20) as r:
+        items = json.loads(r.read().decode()).get("data", {}).get("affected_items", []) or []
 
-msg = data["choices"][0].get("message") or {}
-content = msg.get("content")
-reasoning = msg.get("reasoning")
+    if not items:
+        req_agents = urllib.request.Request(f"{api_url}/agents?limit=20", headers={"Authorization": f"Bearer {token}"}, method="GET")
+        with urllib.request.urlopen(req_agents, context=ctx, timeout=15) as r:
+            agents = json.loads(r.read().decode()).get("data", {}).get("affected_items", []) or []
+        for ag in agents:
+            aid = str(ag.get("id", ""))
+            if aid and aid != "000" and aid != resolved_agent:
+                req_v2 = urllib.request.Request(f"{api_url}/vulnerability/{aid}", headers={"Authorization": f"Bearer {token}"}, method="GET")
+                with urllib.request.urlopen(req_v2, context=ctx, timeout=15) as r2:
+                    it2 = json.loads(r2.read().decode()).get("data", {}).get("affected_items", []) or []
+                if it2:
+                    items = it2
+                    resolved_agent = aid
+                    break
+except Exception as e:
+    sys.stderr.write(f"API_ERR:{e}\n")
 
-source_txt = ""
-if isinstance(content, str) and content.strip():
-    source_txt = content.strip()
-elif isinstance(reasoning, str) and reasoning.strip():
-    if "echo NO_ACTION" in reasoning or "NO_ACTION" in reasoning:
-        source_txt = "echo NO_ACTION"
-    elif any(k in reasoning.lower() for k in ("no issue", "no action", "no explicit issue", "no cve")):
-        source_txt = "echo NO_ACTION"
-    else:
-        for ln in reversed([l.strip() for l in reasoning.splitlines() if l.strip()]):
-            if not ln.lower().startswith(("we need", "let'\''s", "need ", "the prompt", "agent ", "now ", "so ")):
-                source_txt = ln
-                break
+if not items:
+    try:
+        query = json.dumps({
+            "size": 15,
+            "query": {
+                "bool": {
+                    "should": [
+                        {"term": {"agent.id": resolved_agent}},
+                        {"wildcard": {"rule.description": "*CVE*"}}
+                    ],
+                    "minimum_should_match": 1
+                }
+            }
+        }).encode("utf-8")
+        req_idx = urllib.request.Request(
+            f"{idx_url}/wazuh-states-vulnerabilities-*/_search",
+            data=query,
+            headers={"Authorization": f"Basic {auth}", "Content-Type": "application/json"},
+            method="POST"
+        )
+        with urllib.request.urlopen(req_idx, context=ctx, timeout=15) as r:
+            hits = json.loads(r.read().decode()).get("hits", {}).get("hits", [])
+        for h in hits:
+            src = h.get("_source", {})
+            vuln = src.get("vulnerability", {})
+            pkg = src.get("package", {})
+            cve_id = vuln.get("id") or vuln.get("cve") or "CVE-UNKNOWN"
+            name = pkg.get("name") or src.get("data", {}).get("vulnerability", {}).get("package", {}).get("name") or "pkg"
+            ver = pkg.get("version") or ""
+            sev = vuln.get("severity") or ""
+            items.append({"cve": cve_id, "name": name, "version": ver, "severity": sev})
+    except Exception as e:
+        sys.stderr.write(f"IDX_ERR:{e}\n")
 
-if not source_txt:
-    print("EMPTY_CONTENT")
-    sys.exit(0)
+print(f"AGENT_USED={resolved_agent}")
+for it in items[:15]:
+    print(f"{it.get('cve')} | {it.get('name')} {it.get('version')} | severity={it.get('severity')}")
+PY
+)"
 
-txt = source_txt.strip()
-txt = re.sub(r"^```(?:bash|sh)?\s*\n?", "", txt, flags=re.IGNORECASE)
-txt = re.sub(r"\n?```\s*$", "", txt)
-txt = txt.strip()
+USED_AGENT="$(printf '%s\n' "$CVE_OUTPUT" | awk -F= '/^AGENT_USED=/{print $2}' | head -n 1)"
+[ -n "$USED_AGENT" ] && AGENT_ID="$USED_AGENT"
+CVE_LIST="$(printf '%s\n' "$CVE_OUTPUT" | grep -v '^AGENT_USED=')"
 
-lines = [ln.strip() for ln in txt.splitlines() if ln.strip()]
-if not lines:
-    print("EMPTY_CMD")
-    sys.exit(0)
-
-cmd = lines[0]
-forbidden = ("Traceback", "KeyError", "File \"<string>\"", "syntax error", "Error in sys.excepthook")
-if any(tok in cmd for tok in forbidden):
-    print("BLOCKED_TRACEBACK")
-    sys.exit(0)
-
-print(cmd)
-' "$raw_json" 2>/dev/null || echo "PARSER_FAILURE"
-}
-
-is_safe_command() {
-  local cmd="$1"
-  case "$cmd" in
-    ""|"NO_ACTION"|"echo NO_ACTION"|"echo 'NO_ACTION'"|'echo "NO_ACTION"'|\
-    "INVALID_JSON"|"EMPTY_RESPONSE"|"EMPTY_CONTENT"|"EMPTY_CMD"|"PARSER_FAILURE"|"BLOCKED_TRACEBACK"|API_ERROR:*)
-      return 1
-      ;;
-    *"Traceback"*|*"KeyError"*|*"File \"<string>\""*|*"syntax error"*|*"most recent call last"*)
-      return 1
-      ;;
-    *)
-      return 0
-      ;;
-  esac
-}
-
-run_self_tests() {
-  echo "=== TESTS DE VALIDATION final.sh ==="
-  local out
-
-  out="$(extract_ai_cmd '{"choices":[{"message":{"content":"```bash\napt-get update && apt-get install -y --only-upgrade openssl\n```"}}]}')"
-  [ "$out" = "apt-get update && apt-get install -y --only-upgrade openssl" ] || { echo "ECHEC test 1: $out"; return 1; }
-  echo "[OK] Test 1 : extraction commande remediation propre"
-
-  out="$(extract_ai_cmd '{"error":{"code":402,"message":"Insufficient credits"}}')"
-  case "$out" in API_ERROR:*) ;; *) echo "ECHEC test 2: $out"; return 1;; esac
-  is_safe_command "$out" && { echo "ECHEC test 2 safe: $out"; return 1; }
-  echo "[OK] Test 2 : blocage propre sur erreur API"
-
-  out="$(extract_ai_cmd '{"choices":[{"message":{"content":"Traceback (most recent call last):\n  File \"<string>\", line 4"}}]}')"
-  [ "$out" = "BLOCKED_TRACEBACK" ] || { echo "ECHEC test 3: $out"; return 1; }
-  is_safe_command "$out" && { echo "ECHEC test 3 safe: $out"; return 1; }
-  echo "[OK] Test 3 : blocage strict d un Traceback"
-
-  out="$(extract_ai_cmd '{"choices":[{"message":{"content":null,"reasoning":"No issue found on agent 002."}}]}')"
-  [ "$out" = "echo NO_ACTION" ] || { echo "ECHEC test 4: $out"; return 1; }
-  is_safe_command "$out" && { echo "ECHEC test 4 safe: $out"; return 1; }
-  echo "[OK] Test 4 : repli propre sur NO_ACTION"
-
-  echo "=== TOUS LES TESTS UNITAIRES SONT PASSES ==="
-  return 0
-}
-
-if [ "$RUN_TESTS" = "1" ]; then
-  run_self_tests
-  exit $?
-fi
-
-if command -v flock >/dev/null 2>&1 && [ -z "${FINAL_LOCKED:-}" ]; then
-  exec 9>"$LOCK_FILE"
-  if ! flock -n 9; then
-    log_msg "INFO : une autre instance de final.sh est deja en cours, sortie."
+if [ -z "$CVE_LIST" ]; then
+    log_msg "INFO : aucune CVE remontee ou API non accessible (agent cible=$AGENT_ID)."
+    log_msg "Commande IA : echo NO_ACTION"
+    log_msg "INFO : aucune commande executee (echo NO_ACTION)."
+    write_ai_recap "Aucune CVE ou API non accessible" "echo NO_ACTION" "Aucune commande executee" ""
+    log_msg "TERMINE."
     exit 0
-  fi
-  export FINAL_LOCKED=1
 fi
 
-echo "=== PIPELINE FINAL REMEDIATION CVE WAZUH IA - final.sh (AGENT ${AGENT_ID}) ==="
+CVE_COUNT="$(printf '%s\n' "$CVE_LIST" | wc -l)"
+log_msg "INFO : $CVE_COUNT CVE recuperees pour l'agent $AGENT_ID."
 
-if ! command -v docker >/dev/null 2>&1; then
-  log_msg "ERREUR : docker introuvable."
-  exit 1
+CMD_TO_RUN="echo NO_ACTION"
+if [ -n "${OPENROUTER_API_KEY:-}" ]; then
+    PROMPT="Tu es un administrateur systeme Linux senior ayant les pleins pouvoirs sur la machine (agent $AGENT_ID). Voici les CVE detectees :
+$CVE_LIST
+
+Renvoie UNIQUEMENT une commande bash non-interactive (utilise sudo -n et DEBIAN_FRONTEND=noninteractive avec -y si apt est utilise, sans aucune question ni confirmation) pour corriger ou mettre a jour les paquets vulnerables, ou exactement 'echo NO_ACTION' si aucune action n'est possible. Ne mets aucun bloc markdown ni commentaire."
+
+    if ! RAW_AI_CMD="$(call_openrouter "$PROMPT" 2>>"$LOG_FILE")"; then
+        log_msg "ERREUR : appel OpenRouter echoue sur tous les modeles."
+        write_ai_recap "Erreur appel OpenRouter" "N/A" "Appel API OpenRouter echoue" "$CVE_LIST"
+        log_msg "TERMINE."
+        exit 1
+    fi
+
+    CMD_TO_RUN="$(printf '%s\n' "$RAW_AI_CMD" | sed '/^[[:space:]]*$/d' | head -n 20)"
+    [ -z "$CMD_TO_RUN" ] && CMD_TO_RUN="echo NO_ACTION"
 fi
 
-status="$(docker inspect -f '{{.State.Status}}' "$WAZUH_CONTAINER" 2>/dev/null || echo "missing")"
-if [ "$status" != "running" ]; then
-  log_msg "ERREUR : conteneur ${WAZUH_CONTAINER} non actif (${status})."
-  exit 1
+log_msg "Commande IA : $CMD_TO_RUN"
+
+if [[ "$CMD_TO_RUN" == "echo NO_ACTION" || "$CMD_TO_RUN" == "NO_ACTION" ]]; then
+    log_msg "INFO : aucune commande executee (echo NO_ACTION)."
+    write_ai_recap "Aucune action requise" "$CMD_TO_RUN" "Aucune commande executee" "$CVE_LIST"
+    log_msg "TERMINE."
+    exit 0
 fi
 
-OPENROUTER_API_KEY="${OPENROUTER_API_KEY:-$(docker exec "$WAZUH_CONTAINER" sed -n 's/.*"\(sk-or-[^"]*\)".*/\1/p' /var/ossec/integrations/custom-openrouter.py 2>/dev/null | head -n 1 || true)}"
-
-if [ -z "$OPENROUTER_API_KEY" ]; then
-  log_msg "ERREUR : cle OpenRouter introuvable."
-  exit 1
+if [[ "$DRY_RUN" == "1" ]]; then
+    log_msg "INFO : DRY_RUN=1, commande non executee."
+    write_ai_recap "DRY_RUN=1 (simulation)" "$CMD_TO_RUN" "Commande non executee" "$CVE_LIST"
+    log_msg "TERMINE."
+    exit 0
 fi
 
-AGENT_INFO="$(docker exec "$WAZUH_CONTAINER" /var/ossec/bin/agent_control -i "$AGENT_ID" 2>/dev/null || true)"
-RECENT_LOGS="$(docker exec "$WAZUH_CONTAINER" tail -n 20 "$LOG_FILE" 2>/dev/null || true)"
-CVE_LIST="$(fetch_wazuh_cves)"
-
-PROMPT="Tu es un administrateur systeme Wazuh autonome pour l agent ${AGENT_ID}. Analyse l etat de l agent et ses CVE ci-dessous et reponds UNIQUEMENT par une seule ligne de commande bash executable pour corriger ou mettre a jour l agent ${AGENT_ID} face aux CVE detectees (ou 'echo NO_ACTION' si aucune action n est necessaire). Aucun markdown, aucun commentaire, aucun traceback.
-
-Agent ${AGENT_ID}:
-${AGENT_INFO}
-
-CVE / Vulnerabilites detectees via Wazuh pour l agent ${AGENT_ID}:
-${CVE_LIST}
-
-Derniers logs active-responses:
-${RECENT_LOGS}"
-
-PAYLOAD="$(python3 -c '
-import json, sys
-model, prompt, max_tokens, effort = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4]
-payload = {
-    "model": model,
-    "max_tokens": max_tokens,
-    "messages": [{"role": "user", "content": prompt}],
-    "temperature": 0.1
-}
-if effort and effort != "default":
-    payload["reasoning"] = {"effort": effort}
-print(json.dumps(payload))
-' "$OPENROUTER_MODEL" "$PROMPT" "$MAX_TOKENS" "$REASONING_EFFORT" 2>/dev/null)"
-
-RAW_RESP="$(curl -sS --max-time 30 -X POST "$OPENROUTER_URL" \
-  -H "Authorization: Bearer ${OPENROUTER_API_KEY}" \
-  -H "Content-Type: application/json" \
-  -d "$PAYLOAD" 2>/dev/null || true)"
-
-AI_CMD="$(extract_ai_cmd "$RAW_RESP")"
-log_msg "Commande IA : ${AI_CMD}"
-
-case "$AI_CMD" in
-  INVALID_JSON|EMPTY_RESPONSE|EMPTY_CONTENT|EMPTY_CMD|PARSER_FAILURE|BLOCKED_TRACEBACK|API_ERROR:*)
-    log_msg "ERREUR OPENROUTER / PARSING : ${AI_CMD}"
-    log_msg "Reponse brute : ${RAW_RESP}"
-    echo "TERMINE."
-    exit 1
-    ;;
-esac
-
-if [ "$DRY_RUN" != "0" ]; then
-  log_msg "DRY_RUN=${DRY_RUN} : aucune execution lancee."
-  echo "TERMINE."
-  exit 0
-fi
-
-if is_safe_command "$AI_CMD"; then
-  docker exec "$WAZUH_CONTAINER" bash -lc "$AI_CMD" 2>&1 | docker exec -i "$WAZUH_CONTAINER" tee -a "$LOG_FILE" >/dev/null || true
+if sudo -n true 2>/dev/null; then
+    EXEC_OUT="$(sudo -n env DEBIAN_FRONTEND=noninteractive bash -s <<EOF 2>&1
+$CMD_TO_RUN
+EOF
+)"
+    EXEC_RC=$?
 else
-  log_msg "INFO : aucune commande executee (${AI_CMD})."
+    EXEC_OUT="$(DEBIAN_FRONTEND=noninteractive bash -s <<EOF 2>&1
+$CMD_TO_RUN
+EOF
+)"
+    EXEC_RC=$?
 fi
 
-docker exec "$WAZUH_CONTAINER" tail -n 10 "$LOG_FILE" 2>/dev/null || true
-
-if [ "$AUTO_GIT_PUSH" = "1" ] && [ -d "${REPO_DIR}/.git" ]; then
-  (
-    cd "$REPO_DIR" || exit 0
-    cp -f /tmp/commande/final.sh /tmp/commande/resdr.sh 2>/dev/null || true
-    git add final.sh resdr.sh 2>/dev/null || true
-    git commit -m "$COMMIT_MSG" >/dev/null 2>&1 || true
-    git push >/dev/null 2>&1 || true
-  )
+log_msg "SORTIE (code=$EXEC_RC) : $EXEC_OUT"
+if [ "$EXEC_RC" -eq 0 ]; then
+    write_ai_recap "Commande executee avec succes" "$CMD_TO_RUN" "$EXEC_OUT" "$CVE_LIST"
+else
+    write_ai_recap "Erreur execution commande (code $EXEC_RC)" "$CMD_TO_RUN" "$EXEC_OUT" "$CVE_LIST"
 fi
 
-echo "TERMINE."
+log_msg "TERMINE."
