@@ -30,6 +30,19 @@ log_msg() {
 }
 
 resolve_openrouter_key() {
+    if [ -z "${OPENROUTER_API_KEY:-}" ]; then
+        for f in "$HOME/.bashrc" "$HOME/.profile" "/etc/environment"; do
+            if [ -f "$f" ]; then
+                local found
+                found="$(grep -E 'OPENROUTER_API_KEY=' "$f" 2>/dev/null | tail -n 1 | cut -d'=' -f2- | tr -d '"'\'' \r\n')"
+                if [ -n "$found" ]; then
+                    OPENROUTER_API_KEY="$found"
+                    break
+                fi
+            fi
+        done
+    fi
+
     if [ -n "${OPENROUTER_API_KEY:-}" ]; then
         printf '%s' "$OPENROUTER_API_KEY" \vert{} tr -d '\r\n ' > "$KEY_FILE"
         chmod 600 "$KEY_FILE"
@@ -37,6 +50,7 @@ resolve_openrouter_key() {
         export OPENROUTER_API_KEY
         return 0
     fi
+
     if [ -f "$KEY_FILE" ]; then
         OPENROUTER_API_KEY="$(tr -d '\r\n ' < "$KEY_FILE")"
         export OPENROUTER_API_KEY
@@ -134,7 +148,7 @@ Format attendu : 3 a 6 lignes maximum, sans bloc de code."
             recap_body="Resume auto : statut=$status_text | commande=$cmd_text | resultat=$out_text"
         fi
     else
-        recap_body="Resume local (cle OpenRouter absente dans $KEY_FILE) : statut=$status_text | commande=$cmd_text | resultat=$out_text"
+        recap_body="Resume local (OPENROUTER_API_KEY absente) : statut=$status_text | commande=$cmd_text | resultat=$out_text"
     fi
 
     python3 - "$RECAP_FILE" "$AGENT_ID" "$stamp" "$recap_body" <<'PY'
@@ -164,6 +178,11 @@ fi
 log_msg "=== PIPELINE FINAL REMEDIATION CVE WAZUH IA - final.sh (AGENT $AGENT_ID) ==="
 
 resolve_openrouter_key
+if [ -n "${OPENROUTER_API_KEY:-}" ]; then
+    log_msg "INFO : OPENROUTER_API_KEY detectee (${#OPENROUTER_API_KEY} caracteres)."
+else
+    log_msg "WARN : OPENROUTER_API_KEY introuvable dans l'environnement ni dans $KEY_FILE."
+fi
 
 CVE_OUTPUT="$(python3 - "$WAZUH_API_URL" "$WAZUH_INDEXER_URL" "$WAZUH_USER" "$WAZUH_PASS" "$AGENT_ID" <<'PY'
 import base64, json, ssl, sys, urllib.request
@@ -259,10 +278,13 @@ log_msg "INFO : $CVE_COUNT CVE recuperees pour l'agent $AGENT_ID."
 
 CMD_TO_RUN="echo NO_ACTION"
 if [ -n "${OPENROUTER_API_KEY:-}" ]; then
-    PROMPT="Tu es un administrateur systeme Linux senior ayant les pleins pouvoirs sur la machine (agent $AGENT_ID). Voici les CVE detectees :
+    PROMPT="Tu es un administrateur systeme Linux senior avec les pleins pouvoirs root sur la machine (agent $AGENT_ID). Voici les $CVE_COUNT CVE detectees :
 $CVE_LIST
 
-Renvoie UNIQUEMENT une commande bash non-interactive (utilise sudo -n et DEBIAN_FRONTEND=noninteractive avec -y si apt est utilise, sans aucune question ni confirmation) pour corriger ou mettre a jour les paquets vulnerables, ou exactement 'echo NO_ACTION' si aucune action n'est possible. Ne mets aucun bloc markdown ni commentaire."
+Consignes strictes :
+1. Propose directement une commande bash non-interactive pour mettre a jour les paquets listes (ex: sudo -n apt-get update && sudo -n DEBIAN_FRONTEND=noninteractive apt-get install --only-upgrade -y <paquets> ou apt-get upgrade -y).
+2. Ne renvoie 'echo NO_ACTION' QUE si aucun nom de paquet n'est exploitable.
+3. Renvoie UNIQUEMENT la commande shell brute, sur une ou deux lignes, sans markdown, sans explication, sans question."
 
     if ! RAW_AI_CMD="$(call_openrouter "$PROMPT" 2>>"$LOG_FILE")"; then
         log_msg "ERREUR : appel OpenRouter echoue sur tous les modeles."
