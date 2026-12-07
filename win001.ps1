@@ -8,18 +8,84 @@ param(
     [string]$OpenRouterKey = $(if ($env:OPENROUTER_API_KEY) { $env:OPENROUTER_API_KEY } else { "" }),
     [string]$OpenRouterModel = $(if ($env:OPENROUTER_MODEL) { $env:OPENROUTER_MODEL } else { "openrouter/free" }),
     [string]$LogFile = "C:\Temp\vuln-win001.log",
+    [string]$RecapFile = "C:\Temp\recap-win001.md",
     [switch]$Schedule,
     [switch]$SelfUpdate
 )
 
 $ErrorActionPreference = "Stop"
 New-Item -ItemType Directory -Path (Split-Path -Parent $LogFile) -Force | Out-Null
+New-Item -ItemType Directory -Path (Split-Path -Parent $RecapFile) -Force | Out-Null
 
 function Write-Log {
     param([string]$Msg)
     $line = "[$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')] $Msg"
     Write-Host $line
     Add-Content -Path $LogFile -Value $line
+}
+
+function Invoke-OpenRouterChat {
+    param([string]$PromptText)
+    $body = @{
+        model = $OpenRouterModel
+        max_tokens = $MaxTokens
+        messages = @(
+            @{ role = "user"; content = $PromptText }
+        )
+    } | ConvertTo-Json -Depth 5
+
+    $aiResp = Invoke-RestMethod -Uri "https://openrouter.ai/api/v1/chat/completions" -Method Post -Headers @{
+        "Authorization" = "Bearer $OpenRouterKey"
+        "Content-Type"  = "application/json"
+    } -Body $body
+
+    $rawContent = $aiResp.choices[0].message.content
+    if ([string]::IsNullOrWhiteSpace($rawContent)) {
+        throw "EMPTY_CONTENT"
+    }
+    return ($rawContent -replace '```[a-zA-Z]*', '' -replace '```', '').Trim()
+}
+
+function Write-AiRecap {
+    param(
+        [string]$StatusText,
+        [string]$CommandText,
+        [string]$OutputText,
+        [string[]]$Cves
+    )
+    $stamp = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
+    $recapBody = ""
+
+    if (-not [string]::IsNullOrWhiteSpace($OpenRouterKey)) {
+        try {
+            $cveSummary = if ($Cves.Count -gt 0) { ($Cves -join "`n") } else { "Aucune CVE remontee" }
+            $recapPrompt = @"
+Redige un recapitulatif court, clair et structure en francais de ce qui vient d'etre fait sur l'agent Windows $AgentId :
+- Date : $stamp
+- Statut : $StatusText
+- Commande IA : $CommandText
+- Resultat / sortie : $OutputText
+- CVE examinees :
+$cveSummary
+
+Format attendu : un court resume (3 à 6 lignes max), sans code block inutile.
+"@
+            $recapBody = Invoke-OpenRouterChat -PromptText $recapPrompt
+        } catch {
+            $recapBody = "Resume auto : statut=$StatusText | commande=$CommandText | resultat=$OutputText"
+        }
+    } else {
+        $recapBody = "Resume local (sans cle OpenRouter) : statut=$StatusText | commande=$CommandText | resultat=$OutputText"
+    }
+
+    $entry = @"
+## Recap agent $AgentId - $stamp
+$recapBody
+
+---
+"@
+    Add-Content -Path $RecapFile -Value $entry
+    Write-Log "INFO : recapitulatif IA mis a jour dans $RecapFile."
 }
 
 if ($SelfUpdate) {
@@ -75,6 +141,7 @@ if ($cveList.Count -eq 0) {
     Write-Log "INFO : aucune CVE remontee ou API non configuree."
     Write-Log "Commande IA : echo NO_ACTION"
     Write-Log "INFO : aucune commande executee (echo NO_ACTION)."
+    Write-AiRecap -StatusText "Aucune CVE ou API non configuree" -CommandText "echo NO_ACTION" -OutputText "Aucune commande executee" -Cves $cveList
     Write-Log "TERMINE."
     exit 0
 }
@@ -84,28 +151,10 @@ $cmdToRun = "echo NO_ACTION"
 if (-not [string]::IsNullOrWhiteSpace($OpenRouterKey)) {
     try {
         $prompt = "Tu es un assistant securite Windows. Voici les CVE de l'agent $AgentId :`n$($cveList -join "`n")`nRenvoie UNIQUEMENT une commande PowerShell safe et sans explication, ou exactement 'echo NO_ACTION' si aucune action n'est requise."
-        $body = @{
-            model = $OpenRouterModel
-            max_tokens = $MaxTokens
-            messages = @(
-                @{ role = "user"; content = $prompt }
-            )
-        } | ConvertTo-Json -Depth 5
-
-        $aiResp = Invoke-RestMethod -Uri "https://openrouter.ai/api/v1/chat/completions" -Method Post -Headers @{
-            "Authorization" = "Bearer $OpenRouterKey"
-            "Content-Type"  = "application/json"
-        } -Body $body
-
-        $rawContent = $aiResp.choices[0].message.content
-        if ([string]::IsNullOrWhiteSpace($rawContent)) {
-            Write-Log "ERREUR : EMPTY_CONTENT recu depuis OpenRouter."
-            Write-Log "TERMINE."
-            exit 1
-        }
-        $cmdToRun = ($rawContent -replace '```[a-zA-Z]*', '' -replace '```', '').Trim()
+        $cmdToRun = Invoke-OpenRouterChat -PromptText $prompt
     } catch {
         Write-Log "ERREUR appel OpenRouter : $($_.Exception.Message)"
+        Write-AiRecap -StatusText "Erreur appel OpenRouter" -CommandText "N/A" -OutputText $_.Exception.Message -Cves $cveList
         Write-Log "TERMINE."
         exit 1
     }
@@ -115,21 +164,27 @@ Write-Log "Commande IA : $cmdToRun"
 
 if ($cmdToRun -eq "echo NO_ACTION" -or $cmdToRun -eq "NO_ACTION") {
     Write-Log "INFO : aucune commande executee (echo NO_ACTION)."
+    Write-AiRecap -StatusText "Aucune action requise" -CommandText $cmdToRun -OutputText "Aucune commande executee" -Cves $cveList
     Write-Log "TERMINE."
     exit 0
 }
 
 if ($DryRun -eq "1") {
     Write-Log "INFO : DRY_RUN=1, commande non executee."
+    Write-AiRecap -StatusText "DRY_RUN=1 (simulation)" -CommandText $cmdToRun -OutputText "Commande non executee" -Cves $cveList
     Write-Log "TERMINE."
     exit 0
 }
 
+$execOut = ""
 try {
-    $out = Invoke-Expression $cmdToRun 2>&1 | Out-String
-    Write-Log "SORTIE : $($out.Trim())"
+    $execOut = (Invoke-Expression $cmdToRun 2>&1 | Out-String).Trim()
+    Write-Log "SORTIE : $execOut"
+    Write-AiRecap -StatusText "Commande executee" -CommandText $cmdToRun -OutputText $execOut -Cves $cveList
 } catch {
-    Write-Log "ERREUR execution commande : $($_.Exception.Message)"
+    $execOut = $_.Exception.Message
+    Write-Log "ERREUR execution commande : $execOut"
+    Write-AiRecap -StatusText "Erreur execution commande" -CommandText $cmdToRun -OutputText $execOut -Cves $cveList
 }
 
 Write-Log "TERMINE."
