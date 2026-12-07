@@ -7,7 +7,9 @@ param(
     [string]$WazuhPass = $(if ($env:WAZUH_PASS) { $env:WAZUH_PASS } else { "" }),
     [string]$OpenRouterKey = $(if ($env:OPENROUTER_API_KEY) { $env:OPENROUTER_API_KEY } else { "" }),
     [string]$OpenRouterModel = $(if ($env:OPENROUTER_MODEL) { $env:OPENROUTER_MODEL } else { "openrouter/free" }),
-    [string]$LogFile = "C:\Temp\vuln-win001.log"
+    [string]$LogFile = "C:\Temp\vuln-win001.log",
+    [switch]$Schedule,
+    [switch]$SelfUpdate
 )
 
 $ErrorActionPreference = "Stop"
@@ -18,6 +20,25 @@ function Write-Log {
     $line = "[$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')] $Msg"
     Write-Host $line
     Add-Content -Path $LogFile -Value $line
+}
+
+if ($SelfUpdate) {
+    try {
+        Invoke-RestMethod -Uri "https://raw.githubusercontent.com/F0472/commande/main/win001.ps1" -OutFile "C:\Temp\win001.ps1"
+    } catch {
+        Write-Log "WARN : auto-update GitHub impossible ($($_.Exception.Message))."
+    }
+}
+
+if ($Schedule) {
+    try {
+        $act = New-ScheduledTaskAction -Execute "powershell.exe" -Argument "-NoProfile -ExecutionPolicy Bypass -File C:\Temp\win001.ps1 -SelfUpdate"
+        $trg = New-ScheduledTaskTrigger -Once -At (Get-Date) -RepetitionInterval (New-TimeSpan -Minutes 5)
+        Register-ScheduledTask -TaskName "WazuhWin001Remediation" -Action $act -Trigger $trg -Force | Out-Null
+        Write-Log "INFO : tache planifiee WazuhWin001Remediation activee (toutes les 5 min)."
+    } catch {
+        Write-Log "WARN : creation tache planifiee impossible ($($_.Exception.Message))."
+    }
 }
 
 Write-Log "=== PIPELINE REMEDIATION CVE WAZUH WINDOWS - win001.ps1 (AGENT $AgentId) ==="
