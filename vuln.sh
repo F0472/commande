@@ -6,10 +6,11 @@ AGENT_ID="${AGENT_ID:-002}"
 DRY_RUN="${DRY_RUN:-0}"
 OPENROUTER_URL="${OPENROUTER_URL:-https://openrouter.ai/api/v1/chat/completions}"
 OPENROUTER_MODEL="${OPENROUTER_MODEL:-openrouter/auto}"
+MAX_TOKENS="${MAX_TOKENS:-512}"
 LOG_FILE="/var/ossec/logs/active-responses.log"
 REPO_DIR="${REPO_DIR:-/tmp/commande}"
-AUTO_GIT_PUSH="${AUTO_GIT_PUSH:-1}"
-COMMIT_MSG="${COMMIT_MSG:-Update vuln.sh with OpenRouter AI execution}"
+AUTO_GIT_PUSH="${AUTO_GIT_PUSH:-0}"
+COMMIT_MSG="${COMMIT_MSG:-Update vuln.sh with max_tokens limit}"
 
 echo "=== PIPELINE REMEDIATION CVE WAZUH IA (AGENT ${AGENT_ID}) ==="
 
@@ -44,13 +45,14 @@ ${RECENT_LOGS}"
 
 PAYLOAD="$(python3 -c '
 import json, sys
-model, prompt = sys.argv[1], sys.argv[2]
+model, prompt, max_tokens = sys.argv[1], sys.argv[2], int(sys.argv[3])
 print(json.dumps({
     "model": model,
+    "max_tokens": max_tokens,
     "messages": [{"role": "user", "content": prompt}],
     "temperature": 0.1
 }))
-' "$OPENROUTER_MODEL" "$PROMPT")"
+' "$OPENROUTER_MODEL" "$PROMPT" "$MAX_TOKENS")"
 
 RAW_RESP="$(curl -sS -X POST "$OPENROUTER_URL" \
   -H "Authorization: Bearer ${OPENROUTER_API_KEY}" \
