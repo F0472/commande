@@ -52,22 +52,46 @@ print(json.dumps({
 }))
 ' "$OPENROUTER_MODEL" "$PROMPT")"
 
-AI_CMD="$(curl -sS -X POST "$OPENROUTER_URL" \
+RAW_RESP="$(curl -sS -X POST "$OPENROUTER_URL" \
   -H "Authorization: Bearer ${OPENROUTER_API_KEY}" \
   -H "Content-Type: application/json" \
-  -d "$PAYLOAD" | python3 -c '
+  -d "$PAYLOAD" 2>&1 || true)"
+
+AI_CMD="$(python3 -c '
 import json, sys
-data = json.load(sys.stdin)
-txt = data["choices"][0]["message"]["content"].strip()
+raw = sys.argv[1]
+try:
+    data = json.loads(raw)
+except Exception:
+    print("INVALID_JSON")
+    sys.exit(0)
+
+if not isinstance(data, dict) or not data.get("choices"):
+    err = data.get("error", data) if isinstance(data, dict) else raw
+    print("API_ERROR:" + json.dumps(err))
+    sys.exit(0)
+
+msg = data["choices"][0].get("message", {})
+txt = (msg.get("content") or "").strip()
 for prefix in ("```bash", "```sh", "```"):
     if txt.startswith(prefix):
         txt = txt[len(prefix):]
 if txt.endswith("```"):
     txt = txt[:-3]
-print(txt.strip())
-' 2>&1 || true)"
+txt = txt.strip().splitlines()[0].strip() if txt.strip() else "echo NO_ACTION"
+print(txt)
+' "$RAW_RESP")"
 
 echo "[$(date "+%Y-%m-%d %H:%M:%S")] Commande IA : ${AI_CMD}"
+
+case "$AI_CMD" in
+  INVALID_JSON|API_ERROR:*)
+    echo "ERREUR OPENROUTER : ${AI_CMD}"
+    echo "Reponse brute : ${RAW_RESP}"
+    echo "TERMINE."
+    exit 1
+    ;;
+esac
 
 if [ "$DRY_RUN" != "0" ]; then
   echo "DRY_RUN=${DRY_RUN} : aucune execution lancee."
