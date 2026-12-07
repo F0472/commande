@@ -2,7 +2,6 @@
 set -uo pipefail
 
 AGENT_ID="${AGENT_ID:-002}"
-MAX_TOKENS="${MAX_TOKENS:-2048}"
 DRY_RUN="${DRY_RUN:-0}"
 AUTO_GIT_PUSH="${AUTO_GIT_PUSH:-0}"
 WAZUH_API_URL="${WAZUH_API_URL:-https://10.200.192.130:55000}"
@@ -34,10 +33,17 @@ log_msg() {
     fi
 }
 
+clean_key_string() {
+    python3 - "$1" <<'PY'
+import re, sys
+raw = sys.argv[1] if len(sys.argv) > 1 else ""
+sys.stdout.write(re.sub(r"[^A-Za-z0-9._-]", "", raw))
+PY
+}
+
 save_key_everywhere() {
-    local raw_key="$1"
     local clean_key
-    clean_key="$(printf '\%s' "$raw_key" | tr -d '[:space:]')"
+    clean_key="$(clean_key_string "$1")"
     [ -z "$clean_key" ] && return 1
 
     printf '%s\n' "$clean_key" > "$PERSIST_KEY_FILE"
@@ -55,7 +61,7 @@ prompt_key_if_tty() {
         printf 'Entre ta cle API OpenRouter (sk-or-...) : ' > /dev/tty
         IFS= read -r entered < /dev/tty || true
         if [ -n "$entered" ]; then
-            save_key_everywhere "$entered" && log_msg "INFO : cle OpenRouter enregistree dans $PERSIST_KEY_FILE et$KEY_FILE."
+            save_key_everywhere "$entered" && log_msg "INFO : cle OpenRouter nettoyee et enregistree dans $PERSIST_KEY_FILE et$KEY_FILE."
             return 0
         fi
     fi
@@ -74,7 +80,7 @@ resolve_openrouter_key() {
     for candidate in "$PERSIST_KEY_FILE" "$KEY_FILE"; do
         if [ -f "$candidate" ]; then
             local from_file
-            from_file="$(tr -d '[:space:]' < "$candidate" 2>/dev/null || true)"
+            from_file="$(clean_key_string "$(cat "$candidate" 2>/dev/null || true)")"
             if [ -n "$from_file" ]; then
                 save_key_everywhere "$from_file" && return 0
             fi
@@ -84,7 +90,8 @@ resolve_openrouter_key() {
     for env_file in "$HOME/.bashrc" "$HOME/.profile" "/etc/environment"; do
         if [ -f "$env_file" ]; then
             local from_env
-            from_env="$(grep -E 'OPENROUTER_API_KEY=' "$env_file" 2>/dev/null | tail -n 1 | cut -d'=' -f2- | tr -d '"\x27[:space:]' || true)"
+            from_env="$(grep -E 'OPENROUTER_API_KEY=' "$env_file" 2>/dev/null | tail -n 1 | cut -d'=' -f2- || true)"
+            from_env="$(clean_key_string "$from_env")"
             if [ -n "$from_env" ]; then
                 save_key_everywhere "$from_env" && return 0
             fi
@@ -98,10 +105,10 @@ resolve_openrouter_key() {
 
 call_openrouter() {
     local prompt_text="$1"
-    python3 - "$OPENROUTER_API_KEY" "$OPENROUTER_MODEL" "$MAX_TOKENS" "$prompt_text" <<'PY'
+    python3 - "$OPENROUTER_API_KEY" "$OPENROUTER_MODEL" "$prompt_text" <<'PY'
 import json, sys, urllib.error, urllib.request
 
-api_key, primary_model, max_tokens, prompt = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4]
+api_key, primary_model, prompt = sys.argv[1], sys.argv[2], sys.argv[3]
 models = []
 for m in [
     primary_model,
@@ -117,7 +124,6 @@ last_err = "UNKNOWN_ERROR"
 for model in models:
     payload = json.dumps({
         "model": model,
-        "max_tokens": max_tokens,
         "temperature": 0.1,
         "messages": [{"role": "user", "content": prompt}]
     }).encode("utf-8")
@@ -134,7 +140,7 @@ for model in models:
         method="POST"
     )
     try:
-        with urllib.request.urlopen(req, timeout=75) as resp:
+        with urllib.request.urlopen(req, timeout=120) as resp:
             data = json.loads(resp.read().decode("utf-8"))
         choices = data.get("choices") or []
         content = ""
@@ -318,7 +324,7 @@ log_msg "INFO : $CVE_COUNT CVE recuperees pour l'agent $AGENT_ID."
 
 CMD_TO_RUN="echo NO_ACTION"
 if [ -n "${OPENROUTER_API_KEY:-}" ]; then
-    PROMPT="Tu es un administrateur systeme Linux senior ayant les pleins pouvoirs root sur la machine (agent $AGENT_ID). Voici les $CVE_COUNT CVE detectees :
+    PROMPT="Tu es un administrateur systeme Linux senior avec les pleins pouvoirs root sur la machine (agent $AGENT_ID). Voici les $CVE_COUNT CVE detectees :
 $CVE_LIST
 
 Consignes strictes :
