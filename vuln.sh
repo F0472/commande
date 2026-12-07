@@ -10,7 +10,7 @@ MAX_TOKENS="${MAX_TOKENS:-512}"
 LOG_FILE="/var/ossec/logs/active-responses.log"
 REPO_DIR="${REPO_DIR:-/tmp/commande}"
 AUTO_GIT_PUSH="${AUTO_GIT_PUSH:-0}"
-COMMIT_MSG="${COMMIT_MSG:-Update vuln.sh with max_tokens limit}"
+COMMIT_MSG="${COMMIT_MSG:-Fix AI response parsing and max_tokens in vuln.sh}"
 
 echo "=== PIPELINE REMEDIATION CVE WAZUH IA (AGENT ${AGENT_ID}) ==="
 
@@ -35,7 +35,7 @@ fi
 AGENT_INFO="$(docker exec "$WAZUH_CONTAINER" /var/ossec/bin/agent_control -i "$AGENT_ID" 2>&1 || true)"
 RECENT_LOGS="$(docker exec "$WAZUH_CONTAINER" tail -n 25 "$LOG_FILE" 2>&1 || true)"
 
-PROMPT="Tu es un administrateur systeme Wazuh autonome pour l'agent ${AGENT_ID}. Analyse l'etat ci-dessous et reponds UNIQUEMENT par une commande bash executable pour corriger ou mettre a jour l'agent ${AGENT_ID} (ou 'echo NO_ACTION' si aucune action n'est necessaire). Pas de markdown, pas d'explication.
+PROMPT="Tu es un administrateur systeme Wazuh autonome pour l'agent ${AGENT_ID}. Analyse l'etat ci-dessous et reponds UNIQUEMENT par une seule ligne de commande bash executable pour corriger ou mettre a jour l'agent ${AGENT_ID} (ou 'echo NO_ACTION' si aucune action n'est necessaire). Aucun markdown, aucun commentaire, aucun traceback.
 
 Agent ${AGENT_ID}:
 ${AGENT_INFO}
@@ -87,8 +87,8 @@ print(txt)
 echo "[$(date "+%Y-%m-%d %H:%M:%S")] Commande IA : ${AI_CMD}"
 
 case "$AI_CMD" in
-  INVALID_JSON|API_ERROR:*)
-    echo "ERREUR OPENROUTER : ${AI_CMD}"
+  INVALID_JSON|API_ERROR:*|*"Traceback"*|*"KeyError"*|*"File \"<string>\""*)
+    echo "ERREUR OPENROUTER / PARSING : ${AI_CMD}"
     echo "Reponse brute : ${RAW_RESP}"
     echo "TERMINE."
     exit 1
@@ -97,10 +97,11 @@ esac
 
 if [ "$DRY_RUN" != "0" ]; then
   echo "DRY_RUN=${DRY_RUN} : aucune execution lancee."
+  echo "TERMINE."
   exit 0
 fi
 
-if [ -n "$AI_CMD" ] && [ "$AI_CMD" != "echo NO_ACTION" ]; then
+if [ -n "$AI_CMD" ] && [ "$AI_CMD" != "echo NO_ACTION" ] && [ "$AI_CMD" != "NO_ACTION" ]; then
   docker exec "$WAZUH_CONTAINER" bash -lc "$AI_CMD" 2>&1 | docker exec -i "$WAZUH_CONTAINER" tee -a "$LOG_FILE" >/dev/null || true
 fi
 
