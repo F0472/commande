@@ -127,7 +127,8 @@ try {
                     return $cleanText
                 }
                 $lastErr = "EMPTY_CONTENT ($m)"
-            } catch {
+            }
+            catch {
                 $lastErr = "ERR ($m): $($_.Exception.Message)"
             }
         }
@@ -164,10 +165,12 @@ try {
             if ($check -and $check.Contains("PIPELINE REMEDIATION CVE WAZUH WINDOWS")) {
                 Move-Item -Path "C:\Temp\win001.ps1.new" -Destination "C:\Temp\win001.ps1" -Force
                 Write-Log "INFO : auto-update win001.ps1 effectue depuis GitHub."
-            } else {
+            }
+            else {
                 Remove-Item "C:\Temp\win001.ps1.new" -Force -ErrorAction SilentlyContinue
             }
-        } catch {
+        }
+        catch {
             Remove-Item "C:\Temp\win001.ps1.new" -Force -ErrorAction SilentlyContinue
             Write-Log "WARN : auto-update GitHub impossible ($($_.Exception.Message))."
         }
@@ -188,7 +191,8 @@ try {
 
     if (Resolve-OpenRouterKey) {
         Write-Log "INFO : OPENROUTER_API_KEY chargee ($($env:OPENROUTER_API_KEY.Length) caracteres, sauvegardee dans $PersistKeyFile)."
-    } else {
+    }
+    else {
         Write-Log "WARN : OPENROUTER_API_KEY absente. Lance le script dans un terminal interactif pour la saisir."
     }
 
@@ -226,7 +230,8 @@ try {
         foreach ($it in ($items | Select-Object -First 15)) {
             $cveLines.Add("$($it.cve) | $($it.name) $($it.version) | severity=$($it.severity)")
         }
-    } catch {
+    }
+    catch {
         Write-Log "WARN : recuperation API Wazuh impossible ($($_.Exception.Message))."
     }
 
@@ -254,7 +259,8 @@ try {
                 $sev = if ($src.vulnerability.severity) { $src.vulnerability.severity } else { "" }
                 $cveLines.Add("$cveId | $pkgName $pkgVer | severity=$sev")
             }
-        } catch {
+        }
+        catch {
             Write-Log "WARN : recuperation Indexer Wazuh impossible ($($_.Exception.Message))."
         }
     }
@@ -309,7 +315,8 @@ try {
     try {
         $execOut = (Invoke-Expression $cmdToRun | Out-String).Trim()
         $execRc = if ($LASTEXITCODE -ne $null -and $LASTEXITCODE -ne 0) { $LASTEXITCODE } else { 0 }
-    } catch {
+    }
+    catch {
         $execOut = $_.Exception.Message
         $execRc = 1
     }
@@ -317,12 +324,14 @@ try {
     Write-Log "SORTIE (code=$execRc) : $execOut"
     if ($execRc -eq 0) {
         Write-AiRecap -StatusText "Commande executee avec succes" -CmdText $cmdToRun -OutText $execOut -CvesText $cveText
-    } else {
+    }
+    else {
         Write-AiRecap -StatusText "Erreur execution commande (code $execRc)" -CmdText $cmdToRun -OutText $execOut -CvesText $cveText
     }
 
     Write-Log "TERMINE."
-} finally {
+}
+finally {
     if ($mutex) {
         $mutex.ReleaseMutex() | Out-Null
         $mutex.Dispose()
