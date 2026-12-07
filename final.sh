@@ -4,6 +4,7 @@ set -uo pipefail
 AGENT_ID="${AGENT_ID:-002}"
 MAX_TOKENS="${MAX_TOKENS:-2048}"
 DRY_RUN="${DRY_RUN:-0}"
+AUTO_GIT_PUSH="${AUTO_GIT_PUSH:-0}"
 WAZUH_API_URL="${WAZUH_API_URL:-https://10.200.192.130:55000}"
 WAZUH_INDEXER_URL="${WAZUH_INDEXER_URL:-https://10.200.192.130:9200}"
 WAZUH_USER="${WAZUH_USER:-admin}"
@@ -25,7 +26,7 @@ fi
 
 log_msg() {
     local line="[$(date '+%Y-%m-%d %H:%M:%S')] $1"
-    echo "$line" \vert{} tee -a "$LOG_FILE"
+    printf '%s\n' "$line" \vert{} tee -a "$LOG_FILE"
 }
 
 resolve_openrouter_key() {
