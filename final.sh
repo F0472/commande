@@ -10,50 +10,89 @@ WAZUH_INDEXER_URL="${WAZUH_INDEXER_URL:-https://10.200.192.130:9200}"
 WAZUH_USER="${WAZUH_USER:-admin}"
 WAZUH_PASS="${WAZUH_PASS:-SecretPassword}"
 OPENROUTER_MODEL="${OPENROUTER_MODEL:-openrouter/free}"
+PERSIST_KEY_FILE="${PERSIST_KEY_FILE:-$HOME/.openrouter.key}"
 KEY_FILE="${KEY_FILE:-/tmp/openrouter.key}"
 LOG_FILE="${LOG_FILE:-/tmp/vuln-5min.log}"
 RECAP_FILE="${RECAP_FILE:-/tmp/recap-002.md}"
 LOCK_FILE="${LOCK_FILE:-/tmp/final-002.lock}"
 RAW_URL="https://raw.githubusercontent.com/F0472/commande/main/final.sh"
 
-mkdir -p "$(dirname "$LOG_FILE")" "$(dirname "$RECAP_FILE")" "$(dirname "$KEY_FILE")" "$(dirname "$LOCK_FILE")"
+mkdir -p "$(dirname "$LOG_FILE")" "$(dirname "$RECAP_FILE")" "$(dirname "$KEY_FILE")" "$(dirname "$PERSIST_KEY_FILE")" "$(dirname "$LOCK_FILE")"
 
 exec 9>"$LOCK_FILE"
 if ! flock -n 9; then
-    echo "[$(date '+%Y-%m-%d %H:%M:%S')] INFO : une instance de final.sh tourne deja, sortie propre." >> "$LOG_FILE"
+    printf '[%s] INFO : une instance de final.sh tourne deja, sortie propre.\n' "$(date '+\%Y-\%m-\%d \%H:\%M:\%S')" >> "$LOG_FILE"
     exit 0
 fi
 
 log_msg() {
-    local line="[$(date '+%Y-%m-%d %H:%M:%S')] $1"
-    printf '%s\n' "$line" \vert{} tee -a "$LOG_FILE"
+    local line
+    line="[$(date '+%Y-%m-%d %H:%M:%S')] $1"
+    printf '%s\n' "$line" >> "$LOG_FILE"
+    if [ -t 1 ]; then
+        printf '%s\n' "$line"
+    fi
+}
+
+save_key_everywhere() {
+    local raw_key="$1"
+    local clean_key
+    clean_key="$(printf '\%s' "$raw_key" | tr -d '[:space:]')"
+    [ -z "$clean_key" ] && return 1
+
+    printf '%s\n' "$clean_key" > "$PERSIST_KEY_FILE"
+    chmod 600 "$PERSIST_KEY_FILE"
+    printf '%s\n' "$clean_key" > "$KEY_FILE"
+    chmod 600 "$KEY_FILE"
+    OPENROUTER_API_KEY="$clean_key"
+    export OPENROUTER_API_KEY
+    return 0
+}
+
+prompt_key_if_tty() {
+    if [ -r /dev/tty ] && [ -w /dev/tty ]; then
+        local entered=""
+        printf 'Entre ta cle API OpenRouter (sk-or-...) : ' > /dev/tty
+        IFS= read -r entered < /dev/tty || true
+        if [ -n "$entered" ]; then
+            save_key_everywhere "$entered" && log_msg "INFO : cle OpenRouter enregistree dans $PERSIST_KEY_FILE et$KEY_FILE."
+            return 0
+        fi
+    fi
+    return 1
 }
 
 resolve_openrouter_key() {
-    if [ -z "${OPENROUTER_API_KEY:-}" ]; then
-        for f in "$HOME/.bashrc" "$HOME/.profile" "/etc/environment"; do
-            if [ -f "$f" ]; then
-                local found
-                found="$(grep -E 'OPENROUTER_API_KEY=' "$f" 2>/dev/null | tail -n 1 | cut -d'=' -f2- | tr -d '"'\'' \r\n')"
-                if [ -n "$found" ]; then
-                    OPENROUTER_API_KEY="$found"
-                    break
-                fi
-            fi
-        done
+    if [[ "${1:-}" == "--set-key" ]]; then
+        prompt_key_if_tty || true
     fi
 
     if [ -n "${OPENROUTER_API_KEY:-}" ]; then
-        printf '%s' "$OPENROUTER_API_KEY" \vert{} tr -d '\r\n ' > "$KEY_FILE"
-        chmod 600 "$KEY_FILE"
-        OPENROUTER_API_KEY="$(cat "$KEY_FILE")"
-        export OPENROUTER_API_KEY
-        return 0
+        save_key_everywhere "$OPENROUTER_API_KEY" && return 0
     fi
 
-    if [ -f "$KEY_FILE" ]; then
-        OPENROUTER_API_KEY="$(tr -d '\r\n ' < "$KEY_FILE")"
-        export OPENROUTER_API_KEY
+    for candidate in "$PERSIST_KEY_FILE" "$KEY_FILE"; do
+        if [ -f "$candidate" ]; then
+            local from_file
+            from_file="$(tr -d '[:space:]' < "$candidate" 2>/dev/null || true)"
+            if [ -n "$from_file" ]; then
+                save_key_everywhere "$from_file" && return 0
+            fi
+        fi
+    done
+
+    for env_file in "$HOME/.bashrc" "$HOME/.profile" "/etc/environment"; do
+        if [ -f "$env_file" ]; then
+            local from_env
+            from_env="$(grep -E 'OPENROUTER_API_KEY=' "$env_file" 2>/dev/null | tail -n 1 | cut -d'=' -f2- | tr -d '"\x27[:space:]' || true)"
+            if [ -n "$from_env" ]; then
+                save_key_everywhere "$from_env" && return 0
+            fi
+        fi
+    done
+
+    if [[ "${1:-}" != "--no-prompt" ]]; then
+        prompt_key_if_tty || true
     fi
 }
 
@@ -162,6 +201,7 @@ PY
 
 if [[ "${1:-}" == "--self-update" ]]; then
     if curl -fsSL "$RAW_URL" -o /tmp/final.sh.new 2>/dev/null && grep -q "PIPELINE FINAL REMEDIATION" /tmp/final.sh.new; then
+        sed -i 's/\r$//' /tmp/final.sh.new
         mv /tmp/final.sh.new /tmp/final.sh
         chmod +x /tmp/final.sh
     else
@@ -171,17 +211,17 @@ if [[ "${1:-}" == "--self-update" ]]; then
 fi
 
 if [[ "${1:-}" == "--schedule" ]]; then
-    (crontab -l 2>/dev/null | grep -v "/tmp/final.sh"; echo "*/5 * * * * /bin/bash /tmp/final.sh --self-update >/dev/null 2>&1") | crontab -
+    (crontab -l 2>/dev/null | grep -v "final.sh"; echo "*/5 * * * * /bin/bash /tmp/final.sh --self-update --no-prompt >/dev/null 2>&1") | crontab -
     log_msg "INFO : tache cron activee toutes les 5 minutes."
 fi
 
 log_msg "=== PIPELINE FINAL REMEDIATION CVE WAZUH IA - final.sh (AGENT $AGENT_ID) ==="
 
-resolve_openrouter_key
+resolve_openrouter_key "${1:-}"
 if [ -n "${OPENROUTER_API_KEY:-}" ]; then
-    log_msg "INFO : OPENROUTER_API_KEY detectee (${#OPENROUTER_API_KEY} caracteres)."
+    log_msg "INFO : OPENROUTER_API_KEY chargee (${#OPENROUTER_API_KEY} caracteres, sauvegardee dans $PERSIST_KEY_FILE)."
 else
-    log_msg "WARN : OPENROUTER_API_KEY introuvable dans l'environnement ni dans $KEY_FILE."
+    log_msg "WARN : OPENROUTER_API_KEY absente. Lance le script dans un terminal interactif pour la saisir."
 fi
 
 CVE_OUTPUT="$(python3 - "$WAZUH_API_URL" "$WAZUH_INDEXER_URL" "$WAZUH_USER" "$WAZUH_PASS" "$AGENT_ID" <<'PY'
@@ -278,7 +318,7 @@ log_msg "INFO : $CVE_COUNT CVE recuperees pour l'agent $AGENT_ID."
 
 CMD_TO_RUN="echo NO_ACTION"
 if [ -n "${OPENROUTER_API_KEY:-}" ]; then
-    PROMPT="Tu es un administrateur systeme Linux senior avec les pleins pouvoirs root sur la machine (agent $AGENT_ID). Voici les $CVE_COUNT CVE detectees :
+    PROMPT="Tu es un administrateur systeme Linux senior ayant les pleins pouvoirs root sur la machine (agent $AGENT_ID). Voici les $CVE_COUNT CVE detectees :
 $CVE_LIST
 
 Consignes strictes :
