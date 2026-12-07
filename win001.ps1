@@ -58,7 +58,7 @@ try {
         if (-not $clean) { return$false }
         Set-Content -Path $PersistKeyFile -Value$clean -NoNewline -Encoding ASCII
         Set-Content -Path $KeyFile -Value$clean -NoNewline -Encoding ASCII
-        $env:OPENROUTER_API_KEY =$clean
+        [Environment]::SetEnvironmentVariable("OPENROUTER_API_KEY", $clean, "Process")
         return $true
     }
 
@@ -66,6 +66,12 @@ try {
         if ($env:OPENROUTER_API_KEY) {
             if (Save-KeyEverywhere $env:OPENROUTER_API_KEY) { return$true }
         }
+        $machineKey = [Environment]::GetEnvironmentVariable("OPENROUTER_API_KEY", "Machine")
+        if ($machineKey -and (Save-KeyEverywhere $machineKey)) { return$true }
+
+        $userKey = [Environment]::GetEnvironmentVariable("OPENROUTER_API_KEY", "User")
+        if ($userKey -and (Save-KeyEverywhere $userKey)) { return$true }
+
         foreach ($cand in @($PersistKeyFile,$KeyFile)) {
             if ($cand -and (Test-Path$cand)) {
                 $content = Get-Content -Path$cand -Raw -ErrorAction SilentlyContinue
@@ -109,8 +115,14 @@ try {
                 if ($resp.choices -and $resp.choices.Count -gt 0 -and$resp.choices[0].message) {
                     $rawContent = [string]$resp.choices[0].message.content
                 }
-                $cleanLines = ($rawContent -split "`r?`n") \vert{} Where-Object { $_.Trim() -notmatch '^```' }
-                $cleanText = (($cleanLines -join "`n").Trim())
+                $lines =$rawContent -split "`r?`n"
+                $kept = New-Object System.Collections.Generic.List[string]
+                foreach ($ln in$lines) {
+                    if ($ln.Trim() -notmatch '^```') {
+                        $kept.Add($ln)
+                    }
+                }
+                $cleanText = (($kept -join "`n").Trim())
                 if ($cleanText) {
                     return $cleanText
                 }
@@ -133,17 +145,8 @@ try {
         $stamp = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
         $body = ""
         if ($env:OPENROUTER_API_KEY) {
-            $recapPrompt = @"
-Redige un recapitulatif clair, precis et concis en francais de l'intervention sur l'agent Windows $AgentId :
-- Date : $stamp
-- Statut : $StatusText
-- Commande IA : $CmdText
-- Resultat / sortie : $OutText
-- CVE examinees :
-$(if ($CvesText) { $CvesText } else { "Aucune CVE remontee" })
-
-Format attendu : 3 a 6 lignes maximum, sans bloc de code.
-"@
+            $cveSection = if ($CvesText) { $CvesText } else { "Aucune CVE remontee" }
+            $recapPrompt = "Redige un recapitulatif clair, precis et concis en francais de l'intervention sur l'agent Windows $AgentId :`n- Date : $stamp`n- Statut : $StatusText`n- Commande IA : $CmdText`n- Resultat / sortie : $OutText`n- CVE examinees :`n$cveSection`n`nFormat attendu : 3 a 6 lignes maximum, sans bloc de code."
             $body = Invoke-OpenRouterPrompt -PromptText $recapPrompt
         }
         if (-not $body) {
@@ -171,14 +174,14 @@ Format attendu : 3 a 6 lignes maximum, sans bloc de code.
     }
 
     if ($Schedule) {
-        $taskName = "Wazuh-CVE-Remediation-Win001-5min"
+        $taskName = "WazuhWin001Remediation"
         $argList = "-NoProfile -ExecutionPolicy Bypass -File `"C:\Temp\win001.ps1`" -AgentId `"$AgentId`" -SelfUpdate -NoPrompt"
         $action = New-ScheduledTaskAction -Execute "powershell.exe" -Argument $argList
         $trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes 5)
         $principal = New-ScheduledTaskPrincipal -UserId "SYSTEM" -LogonType ServiceAccount -RunLevel Highest
         $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable
         Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null
-        Write-Log "INFO : tache planifiee '$taskName' activee toutes les 5 minutes."
+        Write-Log "INFO : tache planifiee $taskName activee (toutes les 5 min)."
     }
 
     Write-Log "=== PIPELINE REMEDIATION CVE WAZUH WINDOWS - win001.ps1 (AGENT $AgentId) ==="
@@ -193,7 +196,7 @@ Format attendu : 3 a 6 lignes maximum, sans bloc de code.
     $pair = "$WazuhUser`:$WazuhPass"
     $basicAuth = "Basic " + [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes($pair))
 
-    $cveLines = @()
+    $cveLines = New-Object System.Collections.Generic.List[string]
     $resolvedAgent = $AgentId
 
     try {
@@ -221,7 +224,7 @@ Format attendu : 3 a 6 lignes maximum, sans bloc de code.
         }
 
         foreach ($it in ($items | Select-Object -First 15)) {
-            $cveLines += "$($it.cve) | $($it.name) $($it.version) | severity=$($it.severity)"
+            $cveLines.Add("$($it.cve) | $($it.name) $($it.version) | severity=$($it.severity)")
         }
     } catch {
         Write-Log "WARN : recuperation API Wazuh impossible ($($_.Exception.Message))."
@@ -249,7 +252,7 @@ Format attendu : 3 a 6 lignes maximum, sans bloc de code.
                 $pkgName = if ($src.package.name) { $src.package.name } elseif ($src.data.vulnerability.package.name) { $src.data.vulnerability.package.name } else { "pkg" }
                 $pkgVer = if ($src.package.version) { $src.package.version } else { "" }
                 $sev = if ($src.vulnerability.severity) { $src.vulnerability.severity } else { "" }
-                $cveLines += "$cveId | $pkgName $pkgVer | severity=$sev"
+                $cveLines.Add("$cveId | $pkgName $pkgVer | severity=$sev")
             }
         } catch {
             Write-Log "WARN : recuperation Indexer Wazuh impossible ($($_.Exception.Message))."
@@ -272,15 +275,7 @@ Format attendu : 3 a 6 lignes maximum, sans bloc de code.
 
     $cmdToRun = "echo NO_ACTION"
     if ($env:OPENROUTER_API_KEY) {
-        $prompt = @"
-Tu es un administrateur systeme Windows senior avec les pleins pouvoirs Administrateur sur la machine (agent $AgentId). Voici les $($cveLines.Count) CVE detectees :
-$cveText
-
-Consignes strictes :
-1. Propose directement une commande PowerShell non-interactive pour mettre a jour les logiciels/paquets concernes (ex: winget upgrade --id <Id> -h --accept-package-agreements --accept-source-agreements ou Get-WindowsUpdate).
-2. Ne renvoie 'echo NO_ACTION' QUE si aucun paquet/logiciel n'est exploitable.
-3. Renvoie UNIQUEMENT la commande PowerShell brute, sur une ou deux lignes, sans markdown, sans explication, sans question.
-"@
+        $prompt = "Tu es un administrateur systeme Windows senior avec les pleins pouvoirs Administrateur sur la machine (agent $AgentId). Voici les $($cveLines.Count) CVE detectees :`n$cveText`n`nConsignes strictes :`n1. Propose directement une commande PowerShell non-interactive pour mettre a jour les logiciels/paquets concernes (ex: winget upgrade --id <Id> -h --accept-package-agreements --accept-source-agreements ou Get-WindowsUpdate).`n2. Ne renvoie 'echo NO_ACTION' QUE si aucun paquet/logiciel n'est exploitable.`n3. Renvoie UNIQUEMENT la commande PowerShell brute, sur une ou deux lignes, sans markdown, sans explication, sans question."
         $rawAi = Invoke-OpenRouterPrompt -PromptText $prompt
         if (-not $rawAi) {
             Write-Log "ERREUR : appel OpenRouter echoue sur tous les modeles."
@@ -288,7 +283,8 @@ Consignes strictes :
             Write-Log "TERMINE."
             exit 1
         }
-        $cmdToRun = (($rawAi -split "`r?`n") | Where-Object { $_.Trim() -ne "" } | Select-Object -First 20) -join "`n"
+        $rawLines = ($rawAi -split "`r?`n") | Where-Object { $_.Trim() -ne "" } | Select-Object -First 20
+        $cmdToRun = ($rawLines -join "`n")
         if (-not $cmdToRun) { $cmdToRun = "echo NO_ACTION" }
     }
 
