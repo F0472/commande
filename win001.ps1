@@ -2,9 +2,9 @@ param(
     [string]$AgentId = $(if ($env:AGENT_ID) { $env:AGENT_ID } else { "001" }),
     [int]$MaxTokens = $(if ($env:MAX_TOKENS) { [int]$env:MAX_TOKENS } else { 2048 }),
     [string]$DryRun = $(if ($env:DRY_RUN) { $env:DRY_RUN } else { "0" }),
-    [string]$WazuhApiUrl = $(if ($env:WAZUH_API_URL) { $env:WAZUH_API_URL } else { "https://127.0.0.1:55000" }),
-    [string]$WazuhUser = $(if ($env:WAZUH_USER) { $env:WAZUH_USER } else { "wazuh" }),
-    [string]$WazuhPass = $(if ($env:WAZUH_PASS) { $env:WAZUH_PASS } else { "wazuh" }),
+    [string]$WazuhApiUrl = $(if ($env:WAZUH_API_URL) { $env:WAZUH_API_URL } else { "https://10.200.192.30:55000" }),
+    [string]$WazuhUser = $(if ($env:WAZUH_USER) { $env:WAZUH_USER } else { "admin" }),
+    [string]$WazuhPass = $(if ($env:WAZUH_PASS) { $env:WAZUH_PASS } else { "SecretPassword" }),
     [string]$OpenRouterKey = $(if ($env:OPENROUTER_API_KEY) { $env:OPENROUTER_API_KEY } else { "" }),
     [string]$OpenRouterModel = $(if ($env:OPENROUTER_MODEL) { $env:OPENROUTER_MODEL } else { "openrouter/free" }),
     [string]$KeyFile = "C:\Temp\openrouter.key",
@@ -26,14 +26,15 @@ function Write-Log {
     Add-Content -Path $LogFile -Value $line
 }
 
-function Resolve-OpenRouterKey {
+function Resolve-SavedOpenRouterKey {
     param([string]$CurrentKey, [string]$PathKey)
 
     if (-not [string]::IsNullOrWhiteSpace($CurrentKey)) {
-        Set-Content -Path $PathKey -Value $CurrentKey.Trim() -NoNewline -Force
-        [System.Environment]::SetEnvironmentVariable("OPENROUTER_API_KEY", $CurrentKey.Trim(), "Machine")
-        $env:OPENROUTER_API_KEY = $CurrentKey.Trim()
-        return $CurrentKey.Trim()
+        $clean = $CurrentKey.Trim()
+        Set-Content -Path $PathKey -Value $clean -NoNewline -Force
+        [System.Environment]::SetEnvironmentVariable("OPENROUTER_API_KEY", $clean, "Machine")
+        $env:OPENROUTER_API_KEY = $clean
+        return $clean
     }
 
     if (Test-Path $PathKey) {
@@ -44,16 +45,12 @@ function Resolve-OpenRouterKey {
         }
     }
 
-    if ([Environment]::UserInteractive) {
-        $entered = Read-Host "Entre ta cle API OpenRouter"
-        if (-not [string]::IsNullOrWhiteSpace($entered)) {
-            $clean = $entered.Trim()
-            Set-Content -Path $PathKey -Value $clean -NoNewline -Force
-            [System.Environment]::SetEnvironmentVariable("OPENROUTER_API_KEY", $clean, "Machine")
-            $env:OPENROUTER_API_KEY = $clean
-            Write-Log "INFO : cle API OpenRouter sauvegardee dans $PathKey et variables systeme."
-            return $clean
-        }
+    $envMachine = [System.Environment]::GetEnvironmentVariable("OPENROUTER_API_KEY", "Machine")
+    if (-not [string]::IsNullOrWhiteSpace($envMachine)) {
+        $clean = $envMachine.Trim()
+        Set-Content -Path $PathKey -Value $clean -NoNewline -Force
+        $env:OPENROUTER_API_KEY = $clean
+        return $clean
     }
 
     return ""
@@ -111,7 +108,7 @@ Format attendu : un court resume (3 à 6 lignes max), sans code block inutile.
             $recapBody = "Resume auto : statut=$StatusText | commande=$CommandText | resultat=$OutputText"
         }
     } else {
-        $recapBody = "Resume local (sans cle OpenRouter) : statut=$StatusText | commande=$CommandText | resultat=$OutputText"
+        $recapBody = "Resume local (cle OpenRouter absente dans C:\Temp\openrouter.key) : statut=$StatusText | commande=$CommandText | resultat=$OutputText"
     }
 
     $entry = @"
@@ -145,7 +142,7 @@ if ($Schedule) {
 
 Write-Log "=== PIPELINE REMEDIATION CVE WAZUH WINDOWS - win001.ps1 (AGENT $AgentId) ==="
 
-$OpenRouterKey = Resolve-OpenRouterKey -CurrentKey $OpenRouterKey -PathKey $KeyFile
+$OpenRouterKey = Resolve-SavedOpenRouterKey -CurrentKey $OpenRouterKey -PathKey $KeyFile
 
 $cveList = @()
 try {
