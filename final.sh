@@ -4,6 +4,7 @@ set -uo pipefail
 AGENT_ID="${AGENT_ID:-002}"
 DRY_RUN="${DRY_RUN:-0}"
 AUTO_GIT_PUSH="${AUTO_GIT_PUSH:-0}"
+SUDO_PASS="${SUDO_PASS:-user}"
 WAZUH_API_URL="${WAZUH_API_URL:-https://10.200.192.130:55000}"
 WAZUH_INDEXER_URL="${WAZUH_INDEXER_URL:-https://10.200.192.130:9200}"
 WAZUH_USER="${WAZUH_USER:-admin}"
@@ -205,6 +206,23 @@ PY
     log_msg "INFO : recapitulatif IA mis a jour dans $RECAP_FILE."
 }
 
+run_cmd_as_root() {
+    local cmd="$1"
+    if sudo -n true 2>/dev/null; then
+        sudo -n env DEBIAN_FRONTEND=noninteractive bash -s <<EOF 2>&1
+$cmd
+EOF
+    elif [ -n "${SUDO_PASS:-}" ] && printf '%s\n' "$SUDO_PASS" | sudo -S -k true >/dev/null 2>&1; then
+        printf '%s\n' "$SUDO_PASS" | sudo -S env DEBIAN_FRONTEND=noninteractive bash -s <<EOF 2>&1
+$cmd
+EOF
+    else
+        DEBIAN_FRONTEND=noninteractive bash -s <<EOF 2>&1
+$cmd
+EOF
+    fi
+}
+
 if [[ "${1:-}" == "--self-update" ]]; then
     if curl -fsSL "$RAW_URL" -o /tmp/final.sh.new 2>/dev/null && grep -q "PIPELINE FINAL REMEDIATION" /tmp/final.sh.new; then
         sed -i 's/\r$//' /tmp/final.sh.new
@@ -328,7 +346,7 @@ if [ -n "${OPENROUTER_API_KEY:-}" ]; then
 $CVE_LIST
 
 Consignes strictes :
-1. Propose directement une commande bash non-interactive pour mettre a jour les paquets listes (ex: sudo -n apt-get update && sudo -n DEBIAN_FRONTEND=noninteractive apt-get install --only-upgrade -y <paquets> ou apt-get upgrade -y).
+1. Propose directement une commande bash non-interactive pour mettre a jour les paquets listes (ex: apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install --only-upgrade -y <paquets> ou apt-get upgrade -y).
 2. Ne renvoie 'echo NO_ACTION' QUE si aucun nom de paquet n'est exploitable.
 3. Renvoie UNIQUEMENT la commande shell brute, sur une ou deux lignes, sans markdown, sans explication, sans question."
 
@@ -359,19 +377,8 @@ if [[ "$DRY_RUN" == "1" ]]; then
     exit 0
 fi
 
-if sudo -n true 2>/dev/null; then
-    EXEC_OUT="$(sudo -n env DEBIAN_FRONTEND=noninteractive bash -s <<EOF 2>&1
-$CMD_TO_RUN
-EOF
-)"
-    EXEC_RC=$?
-else
-    EXEC_OUT="$(DEBIAN_FRONTEND=noninteractive bash -s <<EOF 2>&1
-$CMD_TO_RUN
-EOF
-)"
-    EXEC_RC=$?
-fi
+EXEC_OUT="$(run_cmd_as_root "$CMD_TO_RUN")"
+EXEC_RC=$?
 
 log_msg "SORTIE (code=$EXEC_RC) : $EXEC_OUT"
 if [ "$EXEC_RC" -eq 0 ]; then
