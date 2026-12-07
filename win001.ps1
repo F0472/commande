@@ -2,7 +2,7 @@ param(
     [string]$AgentId = $(if ($env:AGENT_ID) { $env:AGENT_ID } else { "001" }),
     [int]$MaxTokens = $(if ($env:MAX_TOKENS) { [int]$env:MAX_TOKENS } else { 2048 }),
     [string]$DryRun = $(if ($env:DRY_RUN) { $env:DRY_RUN } else { "0" }),
-    [string]$WazuhApiUrl = $(if ($env:WAZUH_API_URL) { $env:WAZUH_API_URL } else { "https://10.200.192.30:55000" }),
+    [string]$WazuhApiUrl = $(if ($env:WAZUH_API_URL) { $env:WAZUH_API_URL } else { "https://10.200.192.130:55000" }),
     [string]$WazuhUser = $(if ($env:WAZUH_USER) { $env:WAZUH_USER } else { "admin" }),
     [string]$WazuhPass = $(if ($env:WAZUH_PASS) { $env:WAZUH_PASS } else { "SecretPassword" }),
     [string]$OpenRouterKey = $(if ($env:OPENROUTER_API_KEY) { $env:OPENROUTER_API_KEY } else { "" }),
