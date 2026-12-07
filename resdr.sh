@@ -6,11 +6,12 @@ AGENT_ID="${AGENT_ID:-002}"
 DRY_RUN="${DRY_RUN:-0}"
 OPENROUTER_URL="${OPENROUTER_URL:-https://openrouter.ai/api/v1/chat/completions}"
 OPENROUTER_MODEL="${OPENROUTER_MODEL:-openrouter/auto}"
-MAX_TOKENS="${MAX_TOKENS:-512}"
+MAX_TOKENS="${MAX_TOKENS:-2048}"
+REASONING_EFFORT="${REASONING_EFFORT:-none}"
 LOG_FILE="/var/ossec/logs/active-responses.log"
 REPO_DIR="${REPO_DIR:-/tmp/commande}"
 AUTO_GIT_PUSH="${AUTO_GIT_PUSH:-0}"
-COMMIT_MSG="${COMMIT_MSG:-Add resdr.sh full remediation & test script}"
+COMMIT_MSG="${COMMIT_MSG:-Fix reasoning tokens and empty content in resdr.sh}"
 LOCK_FILE="${LOCK_FILE:-/tmp/resdr.lock}"
 RUN_TESTS=0
 
@@ -49,11 +50,26 @@ if not isinstance(data, dict) or not data.get("choices"):
 
 msg = data["choices"][0].get("message") or {}
 content = msg.get("content")
-if not isinstance(content, str) or not content.strip():
+reasoning = msg.get("reasoning")
+
+source_txt = ""
+if isinstance(content, str) and content.strip():
+    source_txt = content.strip()
+elif isinstance(reasoning, str) and reasoning.strip():
+    # Repli si le modele a mis sa reponse dans reasoning sans remplir content
+    if "echo NO_ACTION" in reasoning or "NO_ACTION" in reasoning:
+        source_txt = "echo NO_ACTION"
+    else:
+        for ln in reversed([l.strip() for l in reasoning.splitlines() if l.strip()]):
+            if not ln.lower().startswith(("we need", "let'\''s", "need ", "the prompt", "agent ")):
+                source_txt = ln
+                break
+
+if not source_txt:
     print("EMPTY_CONTENT")
     sys.exit(0)
 
-txt = content.strip()
+txt = source_txt.strip()
 txt = re.sub(r"^```(?:bash|sh)?\s*\n?", "", txt, flags=re.IGNORECASE)
 txt = re.sub(r"\n?```\s*$", "", txt)
 txt = txt.strip()
@@ -91,7 +107,6 @@ is_safe_command() {
 
 run_self_tests() {
   echo "=== TESTS DE VALIDATION resdr.sh ==="
-
   local out
 
   out="$(extract_ai_cmd '{"choices":[{"message":{"content":"```bash\necho TEST_OK\n```"}}]}')"
@@ -108,8 +123,10 @@ run_self_tests() {
   is_safe_command "$out" && { echo "ECHEC test 3 safe: $out"; return 1; }
   echo "[OK] Test 3 : blocage strict d un Traceback"
 
-  is_safe_command "echo NO_ACTION" && { echo "ECHEC test 4: NO_ACTION"; return 1; }
-  echo "[OK] Test 4 : filtrage de echo NO_ACTION"
+  out="$(extract_ai_cmd '{"choices":[{"message":{"content":null,"reasoning":"... so echo NO_ACTION."}}]}')"
+  [ "$out" = "echo NO_ACTION" ] || { echo "ECHEC test 4: $out"; return 1; }
+  is_safe_command "$out" && { echo "ECHEC test 4 safe: $out"; return 1; }
+  echo "[OK] Test 4 : repli propre sur NO_ACTION dans reasoning"
 
   if command -v docker >/dev/null 2>&1; then
     local st
@@ -168,14 +185,17 @@ ${RECENT_LOGS}"
 
 PAYLOAD="$(python3 -c '
 import json, sys
-model, prompt, max_tokens = sys.argv[1], sys.argv[2], int(sys.argv[3])
-print(json.dumps({
+model, prompt, max_tokens, effort = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4]
+payload = {
     "model": model,
     "max_tokens": max_tokens,
     "messages": [{"role": "user", "content": prompt}],
     "temperature": 0.1
-}))
-' "$OPENROUTER_MODEL" "$PROMPT" "$MAX_TOKENS" 2>/dev/null)"
+}
+if effort and effort != "default":
+    payload["reasoning"] = {"effort": effort}
+print(json.dumps(payload))
+' "$OPENROUTER_MODEL" "$PROMPT" "$MAX_TOKENS" "$REASONING_EFFORT" 2>/dev/null)"
 
 RAW_RESP="$(curl -sS --max-time 30 -X POST "$OPENROUTER_URL" \
   -H "Authorization: Bearer ${OPENROUTER_API_KEY}" \
